@@ -5,6 +5,7 @@ import {
   FileImage, Palette, Maximize, Layers, X, FolderOpen, Scissors
 } from 'lucide-react'
 import { formatFileSize } from '@/lib/file-types'
+import { isImageName } from './MergePdfDialog'
 
 type OutputFormat = 'tiff' | 'png' | 'jpg' | 'pdf'
 
@@ -29,7 +30,7 @@ interface ConvertResult {
 }
 
 export function ConvertDialog({ onClose }: { onClose: () => void }) {
-  const { selectedFile } = useAppStore()
+  const { selectedFile, selectedFiles, requestMerge } = useAppStore()
   const [options, setOptions] = useState<ConvertOptions>({
     format: 'tiff',
     colorSpace: 'cmyk',
@@ -56,7 +57,19 @@ export function ConvertDialog({ onClose }: { onClose: () => void }) {
 
   const outputFormats: OutputFormat[] = isPdfInput
     ? (hasGs ? ['tiff', 'png', 'jpg', 'pdf'] : [])
-    : ['tiff', 'png', 'jpg']
+    : (selectedFile && isImageName(selectedFile.name) ? ['tiff', 'png', 'jpg', 'pdf'] : ['tiff', 'png', 'jpg'])
+
+  /** Image → PDF has its own screen (dpi, page size in mm, one PDF or one per image): hand over to it,
+   *  taking every selected image along when this file is part of a selection. */
+  const toPdfDialog = () => {
+    if (!selectedFile) return
+    const pool = selectedFiles.length > 1 && selectedFiles.some(f => f.path === selectedFile.path)
+      ? selectedFiles.filter(f => !f.isDirectory)
+      : [selectedFile]
+    const images = pool.filter(f => isImageName(f.name))
+    requestMerge(images.map(f => f.path), pool.length - images.length, 'convert')
+    onClose()
+  }
 
   const handleConvert = useCallback(async () => {
     if (!selectedFile) return
@@ -125,7 +138,7 @@ export function ConvertDialog({ onClose }: { onClose: () => void }) {
                 <OptionButton
                   key={fmt}
                   active={options.format === fmt}
-                  onClick={() => setOptions(o => {
+                  onClick={() => (fmt === 'pdf' && !isPdfInput) ? toPdfDialog() : setOptions(o => {
                     const needsSwitch = (fmt === 'jpg' || fmt === 'png') && o.colorSpace === 'cmyk'
                     return { ...o, format: fmt, colorSpace: needsSwitch ? 'srgb' : o.colorSpace }
                   })}

@@ -259,6 +259,7 @@ export function Toolbar() {
             <MergePdfDialog
               paths={mergeRequest.paths}
               skipped={mergeRequest.skipped}
+              intent={mergeRequest.intent}
               onClose={clearMergeRequest}
               onDone={() => setTimeout(() => refreshDirectory(), 200)}
             />

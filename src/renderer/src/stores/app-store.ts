@@ -147,8 +147,8 @@ interface AppState {
   clearConvertRequest: () => void
 
   // Combine-PDFs dialog trigger (set by context menu, consumed by Toolbar)
-  mergeRequest: { paths: string[]; skipped: number } | null
-  requestMerge: (paths: string[], skipped: number) => void
+  mergeRequest: { paths: string[]; skipped: number; intent: 'convert' | 'combine' } | null
+  requestMerge: (paths: string[], skipped: number, intent?: 'convert' | 'combine') => void
   clearMergeRequest: () => void
 
   // Picks
@@ -728,7 +728,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     // Combine-PDFs dialog trigger
     mergeRequest: null,
-    requestMerge: (paths, skipped) => set({ mergeRequest: { paths, skipped } }),
+    requestMerge: (paths, skipped, intent = 'combine') => set({ mergeRequest: { paths, skipped, intent } }),
     clearMergeRequest: () => set({ mergeRequest: null }),
 
     // Picks

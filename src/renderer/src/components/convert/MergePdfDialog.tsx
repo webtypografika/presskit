@@ -46,8 +46,10 @@ const mm = (px: number, dpi: number) => Math.round((px / dpi) * 25.4)
  * mix freely. Images keep their colour numbers (see image-to-pdf.ts); their page size comes from
  * their dpi, which the user can change, and MUST type when the file does not state one.
  */
-export function MergePdfDialog({ paths, skipped, onClose, onDone }: {
+export function MergePdfDialog({ paths, skipped, intent = 'combine', onClose, onDone }: {
   paths: string[]
+  /** 'convert' = came from Convert → PDF (images, one PDF each by default); 'combine' = many files into one. */
+  intent?: 'convert' | 'combine'
   /** How many selected files were left out (not PDF and not an image). */
   skipped: number
   onClose: () => void
@@ -59,7 +61,7 @@ export function MergePdfDialog({ paths, skipped, onClose, onDone }: {
   const [loading, setLoading] = useState(true)
   const [outName, setOutName] = useState('')
   const [nameTouched, setNameTouched] = useState(false)
-  const [eachSeparately, setEachSeparately] = useState(false)
+  const [eachSeparately, setEachSeparately] = useState(intent === 'convert')
   const [running, setRunning] = useState(false)
   const [result, setResult] = useState<MergeResult | null>(null)
   const [eachResults, setEachResults] = useState<MergeResult[] | null>(null)
@@ -108,8 +110,9 @@ export function MergePdfDialog({ paths, skipped, onClose, onDone }: {
 
   const allImages = items.length > 0 && items.every(i => i.kind === 'image')
   const allPdfs = items.length > 0 && items.every(i => i.kind === 'pdf')
-  const separate = eachSeparately && allImages && items.length > 1
-  const title = allImages ? 'Make PDF' : allPdfs ? 'Combine PDFs' : 'Combine into one PDF'
+  const asConvert = intent === 'convert' && allImages
+  const separate = eachSeparately && asConvert && items.length > 1
+  const title = asConvert ? 'Convert to PDF' : allPdfs ? 'Combine PDFs' : 'Combine into one PDF'
 
   /** The dpi an image will be placed at: typed > stated > none. */
   const dpiFor = (it: EntryInfo): number | null => {
@@ -137,7 +140,7 @@ export function MergePdfDialog({ paths, skipped, onClose, onDone }: {
   const outDir = items.length ? dirOf(items[0].path) : ''
   const cleanName = outName.trim()
   const finalName = cleanName.toLowerCase().endsWith('.pdf') ? cleanName : `${cleanName}.pdf`
-  const minCount = allImages ? 1 : 2
+  const minCount = asConvert ? 1 : 2
 
   // A disabled button always says why.
   const blockedReason =
@@ -289,7 +292,7 @@ export function MergePdfDialog({ paths, skipped, onClose, onDone }: {
 
       {/* Output + action */}
       <div style={{ padding: '14px 20px', borderTop: '1px solid var(--th-border)', flexShrink: 0 }}>
-        {allImages && items.length > 1 && (
+        {asConvert && items.length > 1 && (
           <div className="flex items-center" style={{ gap: 16, marginBottom: 10 }}>
             <Radio checked={!eachSeparately} onChange={() => { setEachSeparately(false); resetResult() }} label="One PDF with all images" />
             <Radio checked={eachSeparately} onChange={() => { setEachSeparately(true); resetResult() }} label="One PDF per image" />
@@ -347,7 +350,7 @@ export function MergePdfDialog({ paths, skipped, onClose, onDone }: {
             }}
           >
             {running ? <Loader2 size={14} className="animate-spin" /> : <Combine size={14} />}
-            {finished ? 'Done' : running ? 'Working…' : allImages ? 'Make PDF' : 'Combine'}
+            {finished ? 'Done' : running ? 'Working…' : asConvert ? 'Convert to PDF' : 'Combine'}
           </button>
         </div>
       </div>

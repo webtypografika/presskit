@@ -93,15 +93,6 @@ export function ContextMenu({ file, x, y, onClose, onAction }: ContextMenuProps)
   const isZip = isFile && file.name.toLowerCase().endsWith('.zip')
   const isPdf = isFile && isPdfName(file.name)
   const isImage = isFile && isImageName(file.name)
-  // What the PDF dialog would start with: the selection if this file is in it, else just this one.
-  const selectedFiles = useAppStore(s => s.selectedFiles)
-  const pool = selectedFiles.some(f => f.path === file.path) ? selectedFiles.filter(f => !f.isDirectory) : [file]
-  const poolPdfs = pool.filter(f => isPdfName(f.name)).length
-  const poolImages = pool.filter(f => isImageName(f.name)).length
-  const pdfLabel =
-    poolImages === 0 ? (poolPdfs > 1 ? `Combine ${poolPdfs} PDFs...` : 'Combine PDFs...')
-    : poolPdfs === 0 ? (poolImages > 1 ? `Make PDF from ${poolImages} images...` : 'Make PDF...')
-    : `Combine ${poolPdfs + poolImages} files into PDF...`
   const pickedFiles = useAppStore(s => s.pickedFiles)
   const isPicked = isFile && pickedFiles.has(file.name)
 
@@ -178,7 +169,7 @@ export function ContextMenu({ file, x, y, onClose, onAction }: ContextMenuProps)
         <>
           {isPrint && <MenuItem icon={<Scan size={13} />} label="Run Preflight" onClick={() => onAction('preflight')} accent />}
           {canConvert && <MenuItem icon={<RefreshCw size={13} />} label="Convert..." onClick={() => onAction('convert')} />}
-          {(isPdf || isImage) && <MenuItem icon={<Combine size={13} />} label={pdfLabel} onClick={() => onAction('mergePdf')} />}
+          {(isPdf || isImage) && <MenuItem icon={<Combine size={13} />} label="Combine into one PDF..." onClick={() => onAction('mergePdf')} />}
           {isZip && <MenuItem icon={<PackageOpen size={13} />} label="Extract..." onClick={() => onAction('extractZip')} />}
           <Divider />
         </>
