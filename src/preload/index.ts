@@ -199,6 +199,15 @@ const api = {
     hasGhostscript: () => ipcRenderer.invoke('convert:hasGhostscript')
   },
 
+  // Combine PDFs / make PDF from images (pages copied as-is, image colours kept, classic xref for old RIPs)
+  pdfMerge: {
+    inspect: (paths: string[]) => ipcRenderer.invoke('pdfMerge:inspect', paths),
+    suggestName: (firstPath: string, count: number) => ipcRenderer.invoke('pdfMerge:suggestName', firstPath, count),
+    pickFiles: (startDir?: string) => ipcRenderer.invoke('pdfMerge:pickFiles', startDir),
+    run: (inputs: { path: string; dpi?: number }[], outputPath: string) => ipcRenderer.invoke('pdfMerge:run', inputs, outputPath),
+    runEach: (inputs: { path: string; dpi?: number }[]) => ipcRenderer.invoke('pdfMerge:runEach', inputs),
+  },
+
   // Font management
   font: {
     install: (fontPath: string) => ipcRenderer.invoke('font:install', fontPath),

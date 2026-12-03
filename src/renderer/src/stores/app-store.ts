@@ -146,6 +146,11 @@ interface AppState {
   requestConvert: () => void
   clearConvertRequest: () => void
 
+  // Combine-PDFs dialog trigger (set by context menu, consumed by Toolbar)
+  mergeRequest: { paths: string[]; skipped: number } | null
+  requestMerge: (paths: string[], skipped: number) => void
+  clearMergeRequest: () => void
+
   // Picks
   pickedFiles: Set<string>  // set of filenames (not paths)
   picksFilter: 'all' | 'picked' | 'unpicked'
@@ -720,6 +725,11 @@ export const useAppStore = create<AppState>((set, get) => {
     convertRequested: false,
     requestConvert: () => set({ convertRequested: true }),
     clearConvertRequest: () => set({ convertRequested: false }),
+
+    // Combine-PDFs dialog trigger
+    mergeRequest: null,
+    requestMerge: (paths, skipped) => set({ mergeRequest: { paths, skipped } }),
+    clearMergeRequest: () => set({ mergeRequest: null }),
 
     // Picks
     pickedFiles: new Set<string>(),

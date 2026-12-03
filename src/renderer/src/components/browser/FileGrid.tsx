@@ -62,6 +62,7 @@ const PDF_THUMB_MAX_SIZE = 20 * 1024 * 1024 // 20 MB
 import { useAppStore } from '@/stores/app-store'
 import { useShallow } from 'zustand/react/shallow'
 import { ContextMenu } from './ContextMenu'
+import { isPdfName, isImageName } from '../convert/MergePdfDialog'
 import { dragState } from '@/lib/drag-state'
 import { deleteFiles } from '../../lib/delete-files'
 
@@ -129,7 +130,7 @@ export function FileGrid({ files, viewMode, selectedFile, onSelect, onOpen }: {
   const newFolderPending = useAppStore(s => s.newFolderPending)
   const clipboard = useAppStore(s => s.clipboard)
   const {
-    runPreflight, setInspectorTab, selectFile, requestConvert,
+    runPreflight, setInspectorTab, selectFile, requestConvert, requestMerge,
     toggleFileSelection, clearSelection,
     selectFileRange, copyFiles, cutFiles, pasteFiles, togglePick,
     requestNewFolder, clearNewFolder, createNewFolder
@@ -138,6 +139,7 @@ export function FileGrid({ files, viewMode, selectedFile, onSelect, onOpen }: {
     setInspectorTab: s.setInspectorTab,
     selectFile: s.selectFile,
     requestConvert: s.requestConvert,
+    requestMerge: s.requestMerge,
     toggleFileSelection: s.toggleFileSelection,
     clearSelection: s.clearSelection,
     selectFileRange: s.selectFileRange,
@@ -558,6 +560,14 @@ export function FileGrid({ files, viewMode, selectedFile, onSelect, onOpen }: {
       case 'newFolder':
         requestNewFolder()
         break
+      case 'mergePdf': {
+        const pool = selectedFiles.length > 1 && selectedFiles.some(f => f.path === file.path)
+          ? selectedFiles.filter(f => !f.isDirectory)
+          : [file]
+        const usable = pool.filter(f => isPdfName(f.name) || isImageName(f.name))
+        requestMerge(usable.map(f => f.path), pool.length - usable.length)
+        break
+      }
       case 'extractZip': {
         // Hand off to the default Windows app (WinRAR/Explorer) — same model as "Open with"
         window.api.shell.openPath(file.path)
@@ -575,7 +585,7 @@ export function FileGrid({ files, viewMode, selectedFile, onSelect, onOpen }: {
         break
       }
     }
-  }, [ctxMenu, onSelect, selectFile, requestConvert, runPreflight, setInspectorTab, refreshDirectory, copyFiles, cutFiles, pasteFiles, selectedFiles, clearSelection, togglePick, requestNewFolder, showAlert, showConfirm, showChoice])
+  }, [ctxMenu, onSelect, selectFile, requestConvert, requestMerge, runPreflight, setInspectorTab, refreshDirectory, copyFiles, cutFiles, pasteFiles, selectedFiles, clearSelection, togglePick, requestNewFolder, showAlert, showConfirm, showChoice])
 
   // ─── Resizable column widths (list view) ─────────────────────────
   const colWidthsRef = useRef({ type: 80, date: 100, size: 80 })

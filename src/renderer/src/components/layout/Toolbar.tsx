@@ -17,6 +17,7 @@ import type { PresscalCustomer } from '@/lib/ipc'
 import { Breadcrumb } from '../browser/Breadcrumb'
 import { BatchPreflightPanel } from '../batch/BatchPreflightPanel'
 import { ConvertDialog } from '../convert/ConvertDialog'
+import { MergePdfDialog } from '../convert/MergePdfDialog'
 import { FilePackager } from '../tools/FilePackager'
 
 export type OverlayMode = 'none' | 'batch' | 'convert'
@@ -55,6 +56,8 @@ export function Toolbar() {
 
   const convertRequested = useAppStore(s => s.convertRequested)
   const clearConvertRequest = useAppStore(s => s.clearConvertRequest)
+  const mergeRequest = useAppStore(s => s.mergeRequest)
+  const clearMergeRequest = useAppStore(s => s.clearMergeRequest)
 
   const [overlay, setOverlay] = useState<OverlayMode>('none')
   const [showSendEmail, setShowSendEmail] = useState(false)
@@ -243,6 +246,22 @@ export function Toolbar() {
         >
           <div style={{ width: 440, maxHeight: '70vh', borderRadius: 14, overflow: 'hidden', background: 'var(--th-bg-secondary)', boxShadow: '0 8px 40px rgba(0,0,0,0.25)', border: '1px solid var(--th-border)' }}>
             <ConvertDialog onClose={() => setOverlay('none')} />
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {mergeRequest && createPortal(
+        <div style={{ position: 'fixed', inset: 0, zIndex: 50, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(0,0,0,0.3)' }}
+          onClick={(e) => { if (e.target === e.currentTarget) clearMergeRequest() }}
+        >
+          <div style={{ width: 520, borderRadius: 14, overflow: 'hidden', background: 'var(--th-bg-secondary)', boxShadow: '0 8px 40px rgba(0,0,0,0.25)', border: '1px solid var(--th-border)' }}>
+            <MergePdfDialog
+              paths={mergeRequest.paths}
+              skipped={mergeRequest.skipped}
+              onClose={clearMergeRequest}
+              onDone={() => setTimeout(() => refreshDirectory(), 200)}
+            />
           </div>
         </div>,
         document.body
