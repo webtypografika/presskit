@@ -425,7 +425,9 @@ async function handleProtocolUrl(url: string): Promise<void> {
       }
 
       // Enter pick-file mode for gang — renderer handles the click
-      mainWindow?.webContents.send('pick-file-mode', { quoteId, itemId: `gang:${gangIdx}` })
+      // multi=1: PressCal's "many files at once" — select several (Ctrl/Shift), link them together
+      const multi = parsed.searchParams.get('multi') === '1'
+      mainWindow?.webContents.send('pick-file-mode', { quoteId, itemId: `gang:${gangIdx}`, multi })
     }
 
     if (parsed.hostname === 'open-folder') {

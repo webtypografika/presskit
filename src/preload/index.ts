@@ -227,7 +227,7 @@ const api = {
       ipcRenderer.on('open-attachment', (_e, data) => callback(data))
       return () => ipcRenderer.removeAllListeners('open-attachment')
     },
-    onPickFileMode: (callback: (data: { quoteId: string; itemId: string }) => void) => {
+    onPickFileMode: (callback: (data: { quoteId: string; itemId: string; multi?: boolean }) => void) => {
       ipcRenderer.on('pick-file-mode', (_e, data) => callback(data))
       return () => ipcRenderer.removeAllListeners('pick-file-mode')
     },

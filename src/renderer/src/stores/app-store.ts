@@ -91,7 +91,7 @@ interface AppState {
   // entry is usually the company email; the rest are individual contacts.
   // Populated by the folder → customer autofill logic in App.tsx.
   lastCustomerEmailOptions: Array<{ label: string; email: string; kind: 'company' | 'contact' }>
-  pickFileMode: { quoteId: string; itemId: string } | null
+  pickFileMode: { quoteId: string; itemId: string; multi?: boolean } | null
   attachmentQuoteId: string
   emailDetectSeq: number  // bump to force email-autofill re-run
   detectedCustomer: { id: string; name: string; company: string | null; email: string | null } | null

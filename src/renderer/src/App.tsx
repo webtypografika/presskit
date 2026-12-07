@@ -663,9 +663,9 @@ export default function App() {
 
   // Listen for pick-file mode from PressCal
   useEffect(() => {
-    const cleanup = window.api.deepLink.onPickFileMode(({ quoteId, itemId }) => {
+    const cleanup = window.api.deepLink.onPickFileMode(({ quoteId, itemId, multi }) => {
       useAppStore.setState({
-        pickFileMode: { quoteId, itemId }
+        pickFileMode: { quoteId, itemId, multi: !!multi }
       })
     })
 

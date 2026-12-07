@@ -15,8 +15,40 @@ export function FileBrowser() {
   const picksFilter = useAppStore(s => s.picksFilter)
   const selectFile = useAppStore(s => s.selectFile)
   const navigateTo = useAppStore(s => s.navigateTo)
+  const selectedFiles = useAppStore(s => s.selectedFiles)
   const [linking, setLinking] = useState(false)
   const [linked, setLinked] = useState(false)
+
+  // PressCal "many files at once" (multi=1): a click SELECTS (Ctrl/Shift as everywhere in the
+  // grid), and the banner button sends every selected file in one go. Double-click still
+  // links that one file straight away.
+  const multi = !!pickFileMode?.multi
+  const multiPicks = (selectedFiles.length > 0 ? selectedFiles : selectedFile ? [selectedFile] : [])
+    .filter((f: any) => f && !f.isDirectory)
+
+  const handlePickMany = async (list: any[]) => {
+    if (!pickFileMode || list.length === 0) return
+    setLinking(true)
+    try {
+      const gangIdx = parseInt(pickFileMode.itemId.split(':')[1])
+      await window.api.presscal.postToApi('/gang-pick', {
+        quoteId: pickFileMode.quoteId,
+        gangIdx,
+        files: list.map(f => ({ filePath: f.path, fileName: f.name || f.path.split(/[/\\]/).pop() || 'file.pdf' })),
+      })
+      setLinked(true)
+      setTimeout(() => {
+        useAppStore.setState({ pickFileMode: null })
+        setLinked(false)
+      }, 1500)
+    } catch (e) {
+      console.error('Link files error:', e)
+      const msg = (e as any)?.message || String(e) || 'Unknown error'
+      useDialogStore.getState().showAlert(`Failed to link files:\n\n${msg}\n\nCheck the PressCal settings (URL & API key).`)
+    } finally {
+      setLinking(false)
+    }
+  }
 
   const handlePickFile = async (file: any) => {
     if (!pickFileMode || file.isDirectory) return
@@ -88,8 +120,26 @@ export function FileBrowser() {
             <>
               <Link2 size={16} style={{ color: 'var(--th-accent)' }} />
               <span style={{ fontSize: 13, color: 'var(--th-accent)', fontWeight: 600, flex: 1 }}>
-                Select a file to link to a quote item
+                {multi
+                  ? 'Select the files (Ctrl or Shift for several), then link them'
+                  : 'Select a file to link to a quote item'}
               </span>
+              {multi && (
+                <button
+                  onClick={() => handlePickMany(multiPicks)}
+                  disabled={multiPicks.length === 0}
+                  title={multiPicks.length === 0 ? 'Select at least one file first' : undefined}
+                  style={{
+                    border: '1px solid var(--th-accent)', borderRadius: 6, padding: '4px 12px',
+                    background: multiPicks.length ? 'var(--th-accent)' : 'transparent',
+                    color: multiPicks.length ? '#fff' : 'var(--th-accent)',
+                    fontSize: 12, fontWeight: 700,
+                    cursor: multiPicks.length ? 'pointer' : 'not-allowed', opacity: multiPicks.length ? 1 : 0.6,
+                  }}
+                >
+                  Link {multiPicks.length || ''} file{multiPicks.length === 1 ? '' : 's'}
+                </button>
+              )}
               <button
                 onClick={() => useAppStore.setState({ pickFileMode: null })}
                 style={{ border: 'none', background: 'transparent', color: 'var(--th-accent)', cursor: 'pointer' }}
@@ -111,7 +161,7 @@ export function FileBrowser() {
           viewMode={viewMode}
           selectedFile={selectedFile}
           onSelect={(file) => {
-            if (pickFileMode && !file.isDirectory) {
+            if (pickFileMode && !multi && !file.isDirectory) {
               handlePickFile(file)
             } else {
               selectFile(file)
@@ -120,6 +170,8 @@ export function FileBrowser() {
           onOpen={(file) => {
             if (file.isDirectory) {
               navigateTo(file.path)
+            } else if (pickFileMode && multi) {
+              handlePickMany(multiPicks.some((f: any) => f.path === file.path) ? multiPicks : [file])
             } else if (pickFileMode) {
               handlePickFile(file)
             } else {
