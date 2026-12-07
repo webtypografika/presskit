@@ -31,3 +31,12 @@ out-old-*/
 # compile of the .ts, so nothing broke — which is exactly why it would not have been noticed.
 electron.vite.config.js
 electron.vite.config.d.ts
+
+# ─── Vendor manuals (docs/vendor-manuals/) ─────────────────────────────────────
+# Official Skycut and Hi-Link PDFs, ~23 MB, downloaded 01/12/2026 while establishing
+# which WiFi module a D24 takes. Deliberately NOT committed: they are somebody else's
+# copyrighted documents and they would bloat every clone for a reference nobody reads
+# daily. They live in Dropbox, which is this project's channel for exactly that kind of
+# thing. docs/vendor-manuals/README.md IS committed and says what each file is and where
+# it came from, so a fresh clone can fetch them again.
+docs/vendor-manuals/*.pdf
