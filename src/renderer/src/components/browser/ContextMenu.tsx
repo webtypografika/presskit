@@ -196,8 +196,10 @@ export function ContextMenu({ file, x, y, onClose, onAction }: ContextMenuProps)
 
 function PasteMenuItem({ onAction }: { onAction: (action: string) => void }) {
   const clipboard = useAppStore(s => s.clipboard)
-  if (!clipboard) return null
-  const count = clipboard.files.length
+  const osHasFiles = useAppStore(s => s.osClipboardHasFiles)
+  if (!clipboard && !osHasFiles) return null
+  // Files copied in Explorer: their count is only known at paste time.
+  const count = clipboard && !osHasFiles ? clipboard.files.length : 0
   const label = `Paste${count > 1 ? ` (${count})` : ''}`
   return <MenuItem icon={<Clipboard size={13} />} label={label} onClick={() => onAction('pasteFile')} shortcut="Ctrl+V" />
 }

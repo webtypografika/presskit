@@ -129,6 +129,7 @@ export function FileGrid({ files, viewMode, selectedFile, onSelect, onOpen }: {
   const pickedFiles = useAppStore(s => s.pickedFiles)
   const newFolderPending = useAppStore(s => s.newFolderPending)
   const clipboard = useAppStore(s => s.clipboard)
+  const osClipboardHasFiles = useAppStore(s => s.osClipboardHasFiles)
   const {
     runPreflight, setInspectorTab, selectFile, requestConvert, requestMerge,
     toggleFileSelection, clearSelection,
@@ -747,7 +748,7 @@ export function FileGrid({ files, viewMode, selectedFile, onSelect, onOpen }: {
             onClose={() => setBgCtxMenu(null)}
             onPaste={() => { setBgCtxMenu(null); pasteFiles() }}
             onNewFolder={() => { setBgCtxMenu(null); requestNewFolder() }}
-            hasClipboard={!!clipboard}
+            hasClipboard={!!clipboard || osClipboardHasFiles}
           />
         )}
         {dragGhost && <DragGhost {...dragGhost} />}
@@ -865,7 +866,7 @@ export function FileGrid({ files, viewMode, selectedFile, onSelect, onOpen }: {
           onClose={() => setBgCtxMenu(null)}
           onPaste={() => { setBgCtxMenu(null); pasteFiles() }}
           onNewFolder={() => { setBgCtxMenu(null); requestNewFolder() }}
-          hasClipboard={!!clipboard}
+          hasClipboard={!!clipboard || osClipboardHasFiles}
         />
       )}
       {dragGhost && <DragGhost {...dragGhost} />}

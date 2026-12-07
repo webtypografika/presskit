@@ -139,7 +139,7 @@ export function FileBrowser() {
 }
 
 function EmptyFolderView() {
-  const clipboard = useAppStore(s => s.clipboard)
+  const clipboard = useAppStore(s => s.clipboard || s.osClipboardHasFiles)
   const newFolderPending = useAppStore(s => s.newFolderPending)
   const { pasteFiles, requestNewFolder, clearNewFolder, createNewFolder } = useAppStore(useShallow(s => ({
     pasteFiles: s.pasteFiles,

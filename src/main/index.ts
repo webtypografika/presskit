@@ -14,6 +14,7 @@ import { localAuth, localPairAuth, isOpenRoute, LOCAL_KEY_HEADER, LOCAL_KEY_MIN_
 import { registerBatchHandlers } from './batch-engine'
 import { registerConvertHandlers } from './convert-engine'
 import { registerPdfMergeHandlers } from './pdf-merge'
+import { registerOsClipboardHandlers } from './os-clipboard'
 import { registerColorHandlers } from './color-tools'
 import { registerSearchHandlers } from './search-engine'
 import * as everything from './everything-engine'
@@ -2158,6 +2159,7 @@ function registerHandlers(): void {
   registerBatchHandlers(ipcMain)
   registerConvertHandlers(ipcMain)
   registerPdfMergeHandlers(ipcMain)
+  registerOsClipboardHandlers(ipcMain)
   registerColorHandlers(ipcMain)
   registerSearchHandlers(ipcMain)
   registerToolHandlers(ipcMain)

@@ -129,7 +129,12 @@ interface AppState {
   runPreflight: () => Promise<void>
 
   // Clipboard
-  clipboard: { files: FileEntry[]; mode: 'copy' | 'cut' } | null
+  /** osStamp: what the Windows clipboard held when this copy was made — a different stamp at paste
+   *  time means files were copied in Explorer afterwards, and those win. */
+  clipboard: { files: FileEntry[]; mode: 'copy' | 'cut'; osStamp?: string } | null
+  /** Files copied in Windows Explorer are waiting on the Windows clipboard (refreshed on focus / right-click). */
+  osClipboardHasFiles: boolean
+  refreshOsClipboard: () => Promise<void>
   copyFiles: () => void
   cutFiles: () => void
   pasteFiles: () => Promise<void>
@@ -649,30 +654,91 @@ export const useAppStore = create<AppState>((set, get) => {
 
     // Clipboard
     clipboard: null,
+    osClipboardHasFiles: false,
+
+    refreshOsClipboard: async () => {
+      try {
+        const st = await window.api.osClipboard.state()
+        if (st.hasFiles !== get().osClipboardHasFiles) set({ osClipboardHasFiles: st.hasFiles })
+      } catch { /* older main process — ignore */ }
+    },
 
     copyFiles: () => {
       const { selectedFiles, selectedFile } = get()
       const files = selectedFiles.length > 0 ? selectedFiles : (selectedFile ? [selectedFile] : [])
-      if (files.length > 0) set({ clipboard: { files, mode: 'copy' } })
+      if (files.length === 0) return
+      set({ clipboard: { files, mode: 'copy' } })
+      window.api.osClipboard.state().then(st => {
+        const c = get().clipboard
+        if (c && c.files === files) set({ clipboard: { ...c, osStamp: st.stamp } })
+      }).catch(() => {})
     },
 
     cutFiles: () => {
       const { selectedFiles, selectedFile } = get()
       const files = selectedFiles.length > 0 ? selectedFiles : (selectedFile ? [selectedFile] : [])
-      if (files.length > 0) set({ clipboard: { files, mode: 'cut' } })
+      if (files.length === 0) return
+      set({ clipboard: { files, mode: 'cut' } })
+      window.api.osClipboard.state().then(st => {
+        const c = get().clipboard
+        if (c && c.files === files) set({ clipboard: { ...c, osStamp: st.stamp } })
+      }).catch(() => {})
     },
 
     pasteFiles: async () => {
       const { clipboard, currentPath } = get()
-      if (!clipboard || !currentPath) return
-      const paths = clipboard.files.map(f => f.path)
+      if (!currentPath) return
+
+      // Which clipboard is newer? Files copied in Explorer after PressKit's own copy win.
+      let os: { hasFiles: boolean; stamp: string } = { hasFiles: false, stamp: '' }
+      try { os = await window.api.osClipboard.state() } catch { /* ignore */ }
+      // (osStamp still undefined = PressKit's copy happened a moment ago, so it is the newer one.)
+      const useOs = os.hasFiles && (!clipboard || (clipboard.osStamp !== undefined && os.stamp !== clipboard.osStamp))
+
+      let paths: string[]
+      let mode: 'copy' | 'cut'
+      if (useOs) {
+        const got = await window.api.osClipboard.readFiles()
+        if (got.paths.length === 0) {
+          useDialogStore.getState().showAlert('Could not read the files copied in Windows. Try again, or drag them in.')
+          return
+        }
+        paths = got.paths
+        mode = got.mode
+      } else {
+        if (!clipboard) return
+        paths = clipboard.files.map(f => f.path)
+        mode = clipboard.mode
+      }
+
+      // Same name already here → ask, like Explorer does (copying used to replace without a word).
+      const sep = currentPath.includes('/') && !currentPath.includes('\\') ? '/' : '\\'
+      const here = new Set((get().tabs.find(t => t.id === get().activeTabId)?.files || []).map(f => f.name.toLowerCase()))
+      const clashes = paths.filter(p => {
+        const name = p.split(/[\\/]/).pop() || ''
+        const samePlace = p.toLowerCase() === (currentPath.replace(/[\\/]+$/, '') + sep + name).toLowerCase()
+        return !samePlace && here.has(name.toLowerCase())
+      })
+      if (clashes.length > 0) {
+        const names = clashes.slice(0, 8).map(p => `• ${p.split(/[\\/]/).pop()}`).join('\n') + (clashes.length > 8 ? `\n… and ${clashes.length - 8} more` : '')
+        const ok = await useDialogStore.getState().showConfirm(
+          `${clashes.length === 1 ? 'A file with this name is' : `${clashes.length} files with these names are`} already in this folder:\n\n${names}\n\nReplace ${clashes.length === 1 ? 'it' : 'them'}?`,
+          'Replace files?'
+        )
+        if (!ok) return
+      }
       try {
         let results: Array<{ source: string; dest: string; ok: boolean; error?: string }>
-        if (clipboard.mode === 'copy') {
+        if (mode === 'copy') {
           results = await window.api.fs.copy(paths, currentPath)
         } else {
           results = await window.api.fs.move(paths, currentPath)
-          set({ clipboard: null })
+          if (useOs) {
+            await window.api.osClipboard.clear()
+            set({ osClipboardHasFiles: false })
+          } else {
+            set({ clipboard: null })
+          }
         }
         await get().refreshDirectory()
 
@@ -684,7 +750,7 @@ export const useAppStore = create<AppState>((set, get) => {
             `• ${f.source.split(/[\\/]/).pop()}: ${f.error || 'unknown error'}`
           ).join('\n')
           useDialogStore.getState().showAlert(
-            `${clipboard.mode === 'copy' ? 'Copy' : 'Move'} failed for ${failures.length} file${failures.length === 1 ? '' : 's'}:\n\n${list}\n\n` +
+            `${mode === 'copy' ? 'Copy' : 'Move'} failed for ${failures.length} file${failures.length === 1 ? '' : 's'}:\n\n${list}\n\n` +
             `Likely cause: the file is open in another application or locked by Dropbox/antivirus.`
           )
         }

@@ -199,6 +199,13 @@ const api = {
     hasGhostscript: () => ipcRenderer.invoke('convert:hasGhostscript')
   },
 
+  // Files copied in Windows Explorer (Ctrl+C/X there, Ctrl+V here)
+  osClipboard: {
+    state: () => ipcRenderer.invoke('osClipboard:state') as Promise<{ hasFiles: boolean; stamp: string }>,
+    readFiles: () => ipcRenderer.invoke('osClipboard:readFiles') as Promise<{ paths: string[]; mode: 'copy' | 'cut' }>,
+    clear: () => ipcRenderer.invoke('osClipboard:clear') as Promise<void>,
+  },
+
   // Combine PDFs / make PDF from images (pages copied as-is, image colours kept, classic xref for old RIPs)
   pdfMerge: {
     inspect: (paths: string[]) => ipcRenderer.invoke('pdfMerge:inspect', paths),

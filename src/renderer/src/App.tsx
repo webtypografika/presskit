@@ -251,6 +251,19 @@ export default function App() {
     return () => window.removeEventListener('keydown', handler)
   }, [])
 
+  // Files copied in Windows Explorer: keep "Paste" in the right-click menus in step with the Windows
+  // clipboard. Checked when PressKit comes back to the front and on every right-click (cheap).
+  useEffect(() => {
+    const refresh = () => { useAppStore.getState().refreshOsClipboard() }
+    refresh()
+    window.addEventListener('focus', refresh)
+    window.addEventListener('contextmenu', refresh, true)
+    return () => {
+      window.removeEventListener('focus', refresh)
+      window.removeEventListener('contextmenu', refresh, true)
+    }
+  }, [])
+
   // Listen for deep link attachments from PressCal
   useEffect(() => {
     const cleanup = window.api.deepLink.onOpenAttachment(({ tempPath, filename, mime, quoteId }) => {
