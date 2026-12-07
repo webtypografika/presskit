@@ -92,6 +92,9 @@ interface AppState {
   // Populated by the folder → customer autofill logic in App.tsx.
   lastCustomerEmailOptions: Array<{ label: string; email: string; kind: 'company' | 'contact' }>
   pickFileMode: { quoteId: string; itemId: string; multi?: boolean } | null
+  /** Multi-pick "basket": the files gathered for PressCal so far. Survives moving between
+   *  folders (the grid selection does not); emptied when a pick starts or ends. */
+  pickBasket: FileEntry[]
   attachmentQuoteId: string
   emailDetectSeq: number  // bump to force email-autofill re-run
   detectedCustomer: { id: string; name: string; company: string | null; email: string | null } | null
@@ -267,6 +270,7 @@ export const useAppStore = create<AppState>((set, get) => {
     lastCustomerEmail: '',
     lastCustomerEmailOptions: [],
     pickFileMode: null,
+    pickBasket: [],
     attachmentQuoteId: '',
     emailDetectSeq: 0,
     detectedCustomer: null,

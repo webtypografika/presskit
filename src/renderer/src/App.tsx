@@ -665,7 +665,8 @@ export default function App() {
   useEffect(() => {
     const cleanup = window.api.deepLink.onPickFileMode(({ quoteId, itemId, multi }) => {
       useAppStore.setState({
-        pickFileMode: { quoteId, itemId, multi: !!multi }
+        pickFileMode: { quoteId, itemId, multi: !!multi },
+        pickBasket: [],
       })
     })
 

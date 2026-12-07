@@ -3,6 +3,7 @@ import { useAppStore } from '@/stores/app-store'
 import { useDialogStore } from '@/stores/dialog-store'
 import { useShallow } from 'zustand/react/shallow'
 import { FileGrid } from './FileGrid'
+import type { FileEntry } from '@/lib/file-types'
 import { Loader2, Link2, X, CheckCircle, FolderPlus, Clipboard } from 'lucide-react'
 
 export function FileBrowser() {
@@ -15,16 +16,41 @@ export function FileBrowser() {
   const picksFilter = useAppStore(s => s.picksFilter)
   const selectFile = useAppStore(s => s.selectFile)
   const navigateTo = useAppStore(s => s.navigateTo)
-  const selectedFiles = useAppStore(s => s.selectedFiles)
+  const pickBasket = useAppStore(s => s.pickBasket)
+  const selectFileRange = useAppStore(s => s.selectFileRange)
+  const currentPath = useAppStore(s => s.currentPath)
   const [linking, setLinking] = useState(false)
   const [linked, setLinked] = useState(false)
 
-  // PressCal "many files at once" (multi=1): a click SELECTS (Ctrl/Shift as everywhere in the
-  // grid), and the banner button sends every selected file in one go. Double-click still
-  // links that one file straight away.
+  // PressCal "many files at once" (multi=1). The files go into a BASKET, not the selection:
+  // George, 07/12 — Ctrl was needed, and moving to another folder lost what he had picked, so
+  // files from two folders could not be sent together. A plain click puts a file in or takes it
+  // out, Shift adds a range, and the basket stays while he moves between folders. The banner
+  // says how many, from how many folders, and lists them with a × each.
   const multi = !!pickFileMode?.multi
-  const multiPicks = (selectedFiles.length > 0 ? selectedFiles : selectedFile ? [selectedFile] : [])
-    .filter((f: any) => f && !f.isDirectory)
+  const multiPicks = pickBasket
+  const basketFolders = new Set(pickBasket.map(f => f.path.slice(0, Math.max(f.path.lastIndexOf('/'), f.path.lastIndexOf('\\'))))).size
+
+  const pickToBasket = (list: FileEntry[], mode: 'toggle' | 'add') => {
+    const cur = useAppStore.getState().pickBasket
+    let next: FileEntry[]
+    if (mode === 'toggle' && list.length === 1 && cur.some(f => f.path === list[0].path)) {
+      next = cur.filter(f => f.path !== list[0].path)
+    } else {
+      next = [...cur, ...list.filter(f => !cur.some(c => c.path === f.path))]
+    }
+    useAppStore.setState({ pickBasket: next })
+  }
+
+  // The grid highlights its selection — so in a multi-pick the selection IS the part of the
+  // basket that sits in this folder, re-applied after every move (moving clears the selection).
+  useEffect(() => {
+    if (!multi) return
+    const here = new Set(files.map(f => f.path))
+    selectFileRange(pickBasket.filter(f => here.has(f.path)))
+  }, [multi, pickBasket, files, currentPath, selectFileRange])
+
+  const endPick = () => useAppStore.setState({ pickFileMode: null, pickBasket: [] })
 
   const handlePickMany = async (list: any[]) => {
     if (!pickFileMode || list.length === 0) return
@@ -38,7 +64,7 @@ export function FileBrowser() {
       })
       setLinked(true)
       setTimeout(() => {
-        useAppStore.setState({ pickFileMode: null })
+        endPick()
         setLinked(false)
       }, 1500)
     } catch (e) {
@@ -72,7 +98,7 @@ export function FileBrowser() {
       // PressCal auto-refreshes via polling
 
       setTimeout(() => {
-        useAppStore.setState({ pickFileMode: null })
+        endPick()
         setLinked(false)
       }, 1500)
     } catch (e) {
@@ -121,7 +147,9 @@ export function FileBrowser() {
               <Link2 size={16} style={{ color: 'var(--th-accent)' }} />
               <span style={{ fontSize: 13, color: 'var(--th-accent)', fontWeight: 600, flex: 1 }}>
                 {multi
-                  ? 'Select the files (Ctrl or Shift for several), then link them'
+                  ? (multiPicks.length
+                      ? `${multiPicks.length} file${multiPicks.length === 1 ? '' : 's'} from ${basketFolders} folder${basketFolders === 1 ? '' : 's'} — click to add or remove, other folders too`
+                      : 'Click the files to add them (Shift for a range) — you can move to other folders, they stay picked')
                   : 'Select a file to link to a quote item'}
               </span>
               {multi && (
@@ -141,13 +169,32 @@ export function FileBrowser() {
                 </button>
               )}
               <button
-                onClick={() => useAppStore.setState({ pickFileMode: null })}
+                onClick={() => endPick()}
                 style={{ border: 'none', background: 'transparent', color: 'var(--th-accent)', cursor: 'pointer' }}
               >
                 <X size={16} />
               </button>
             </>
           )}
+        </div>
+      )}
+      {pickFileMode && multi && !linked && !linking && multiPicks.length > 0 && (
+        <div style={{
+          padding: '6px 16px 8px', display: 'flex', flexWrap: 'wrap', gap: 6, maxHeight: 96, overflowY: 'auto',
+          background: 'rgba(110,200,200,0.06)', borderBottom: '1px solid rgba(110,200,200,0.2)', flexShrink: 0,
+        }}>
+          {multiPicks.map(f => (
+            <span key={f.path} title={f.path} style={{
+              display: 'inline-flex', alignItems: 'center', gap: 4, padding: '2px 4px 2px 8px', borderRadius: 5,
+              border: '1px solid rgba(110,200,200,0.35)', fontSize: 11, color: 'var(--th-accent)', maxWidth: 220,
+            }}>
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{f.name}</span>
+              <button onClick={() => pickToBasket([f], 'toggle')} title="Remove"
+                style={{ border: 'none', background: 'transparent', color: 'var(--th-accent)', cursor: 'pointer', padding: 0, display: 'flex' }}>
+                <X size={12} />
+              </button>
+            </span>
+          ))}
         </div>
       )}
 
@@ -160,6 +207,7 @@ export function FileBrowser() {
           })}
           viewMode={viewMode}
           selectedFile={selectedFile}
+          onPickClick={pickFileMode && multi ? pickToBasket : undefined}
           onSelect={(file) => {
             if (pickFileMode && !multi && !file.isDirectory) {
               handlePickFile(file)
@@ -171,7 +219,8 @@ export function FileBrowser() {
             if (file.isDirectory) {
               navigateTo(file.path)
             } else if (pickFileMode && multi) {
-              handlePickMany(multiPicks.some((f: any) => f.path === file.path) ? multiPicks : [file])
+              // A double-click is two clicks (in, out) and then this: it ends with the file IN.
+              pickToBasket([file], 'add')
             } else if (pickFileMode) {
               handlePickFile(file)
             } else {

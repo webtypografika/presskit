@@ -117,12 +117,15 @@ function FileThumbnail({ file, size }: { file: FileEntry; size: number }) {
   )
 }
 
-export function FileGrid({ files, viewMode, selectedFile, onSelect, onOpen }: {
+export function FileGrid({ files, viewMode, selectedFile, onSelect, onOpen, onPickClick }: {
   files: FileEntry[]
   viewMode: ViewMode
   selectedFile: FileEntry | null
   onSelect: (file: FileEntry) => void
   onOpen: (file: FileEntry) => void
+  /** PressCal multi-pick: a click on a FILE goes to the basket instead of the selection —
+   *  plain click (Ctrl or not) toggles it, Shift adds the range. Folders behave as always. */
+  onPickClick?: (files: FileEntry[], mode: 'toggle' | 'add') => void
 }) {
   const thumbnailSize = useAppStore(s => s.thumbnailSize)
   const selectedFiles = useAppStore(s => s.selectedFiles)
@@ -242,6 +245,17 @@ export function FileGrid({ files, viewMode, selectedFile, onSelect, onOpen }: {
   const handleClick = useCallback((e: React.MouseEvent, file: FileEntry, index: number) => {
     // Use sortedFiles for list view so shift-click ranges match visual order
     const visibleFiles = viewMode === 'list' ? sortedFiles : files
+    if (onPickClick && !file.isDirectory) {
+      if (e.shiftKey && lastClickedIndexRef.current >= 0) {
+        const start = Math.min(lastClickedIndexRef.current, index)
+        const end = Math.max(lastClickedIndexRef.current, index)
+        onPickClick(visibleFiles.slice(start, end + 1).filter(f => !f.isDirectory), 'add')
+      } else {
+        onPickClick([file], 'toggle')
+      }
+      lastClickedIndexRef.current = index
+      return
+    }
     if (e.shiftKey && lastClickedIndexRef.current >= 0) {
       // Shift+click: select range
       const start = Math.min(lastClickedIndexRef.current, index)
@@ -257,7 +271,7 @@ export function FileGrid({ files, viewMode, selectedFile, onSelect, onOpen }: {
       onSelect(file)
       lastClickedIndexRef.current = index
     }
-  }, [files, sortedFiles, viewMode, toggleFileSelection, selectFileRange, onSelect])
+  }, [files, sortedFiles, viewMode, toggleFileSelection, selectFileRange, onSelect, onPickClick])
 
   const handleContextMenu = useCallback((e: React.MouseEvent, file: FileEntry) => {
     e.preventDefault()
