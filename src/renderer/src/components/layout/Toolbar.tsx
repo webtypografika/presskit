@@ -4,9 +4,9 @@ import {
   HardDrive, Cloud, Layers, RefreshCcw, Search, Send,
   PanelLeft, PanelRight, Eye, EyeOff,
   Pencil, Package, RectangleHorizontal,
-  FolderPlus, Archive, Clock, X
+  FolderPlus, Archive, Clock, X, Ellipsis
 } from 'lucide-react'
-import { useState, useCallback, useRef, useEffect, useMemo } from 'react'
+import { useState, useCallback, useRef, useEffect, useLayoutEffect, useMemo } from 'react'
 import { createPortal } from 'react-dom'
 import { FileTypeIcon } from '../browser/FileTypeIcon'
 import type { FileType } from '@/lib/file-types'
@@ -96,13 +96,53 @@ export function Toolbar() {
     }
   }, [currentPath])
 
+  /* A narrow window must never push buttons off the right edge.
+     George, 18/12: in the print room the screen stands in portrait, and Send,
+     Grid, List and Inspector fell off the side with no way to reach them.
+     The row measures itself and steps down only as far as it has to:
+       0 = everything with its name,
+       1 = icons only (the name shows on hover),
+       2 = the less-used tools move into the "⋯" menu.
+     Sidebar, the arrows, Preview, Preflight, Send and Inspector never leave. */
+  const rowRef = useRef<HTMLDivElement>(null)
+  const [compact, setCompact] = useState<0 | 1 | 2>(0)
+  const [resizeTick, setResizeTick] = useState(0)
+  const [moreOpen, setMoreOpen] = useState(false)
+  useEffect(() => {
+    const el = rowRef.current
+    if (!el) return
+    let lastWidth = el.clientWidth
+    const ro = new ResizeObserver(() => {
+      const w = el.clientWidth
+      if (w === lastWidth) return
+      lastWidth = w
+      // Start again from the full row: a wider window may now fit it.
+      setCompact(0)
+      setResizeTick(t => t + 1)
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+  // Before paint: if the row spills over, take the next step down. Runs again
+  // after each step, so it settles on the first level that fits.
+  useLayoutEffect(() => {
+    const el = rowRef.current
+    if (!el) return
+    if (el.scrollWidth > el.clientWidth + 1 && compact < 2) {
+      setCompact((compact + 1) as 1 | 2)
+    }
+  }, [compact, resizeTick, filesToSend.length, canArchive, viewMode, overlay])
+  const iconOnly = compact >= 1
+  const tucked = compact >= 2
+  useEffect(() => { if (!tucked) setMoreOpen(false) }, [tucked])
+
   return (
     <>
       {/* Row 1: Main toolbar with labels */}
-      <div className="titlebar-no-drag flex items-center flex-shrink-0" style={{ height: 52, padding: '0 16px' }}>
+      <div ref={rowRef} className="titlebar-no-drag flex items-center flex-shrink-0" style={{ height: 52, padding: '0 16px', overflow: 'hidden', minWidth: 0 }}>
 
         {/* Sidebar toggle */}
-        <LabeledButton icon={<PanelLeft size={16} />} label="Sidebar" onClick={() => setShowSidebar(!showSidebar)} active={showSidebar} />
+        <LabeledButton icon={<PanelLeft size={16} />} label="Sidebar" onClick={() => setShowSidebar(!showSidebar)} active={showSidebar} compact={iconOnly} />
 
         <div className="w-px h-7 bg-border flex-shrink-0" style={{ margin: '0 10px' }} />
 
@@ -119,19 +159,39 @@ export function Toolbar() {
 
         {/* Panels */}
         <div className="flex items-center" style={{ gap: 4 }}>
-          <LabeledButton icon={previewOpen ? <Eye size={16} /> : <EyeOff size={16} />} label="Preview" onClick={togglePreview} active={previewOpen} />
+          <LabeledButton icon={previewOpen ? <Eye size={16} /> : <EyeOff size={16} />} label="Preview" onClick={togglePreview} active={previewOpen} compact={iconOnly} />
         </div>
 
         <div className="w-px h-7 bg-border flex-shrink-0" style={{ margin: '0 10px' }} />
 
         {/* File actions */}
-        <div className="flex items-center" style={{ gap: 4 }}>
-          <LabeledButton icon={<Scan size={16} />} label="Preflight" onClick={runPreflight} disabled={!canPreflight} accent />
-          <LabeledButton icon={<Layers size={16} />} label="Batch" onClick={() => setOverlay(overlay === 'batch' ? 'none' : 'batch')} active={overlay === 'batch'} />
-          <LabeledButton icon={<RefreshCcw size={16} />} label="Convert" onClick={() => setOverlay(overlay === 'convert' ? 'none' : 'convert')} active={overlay === 'convert'} disabled={!canPreflight} />
-          <LabeledButton icon={<Package size={16} />} label="Collect" onClick={() => setShowPackager(true)} />
-          {canArchive && (
-            <LabeledButton icon={<Archive size={16} />} label="Archive" onClick={handleArchive} />
+        <div className="flex items-center flex-shrink-0" style={{ gap: 4 }}>
+          <LabeledButton icon={<Scan size={16} />} label="Preflight" onClick={runPreflight} disabled={!canPreflight} accent compact={iconOnly} />
+          {!tucked && (
+            <>
+              <LabeledButton icon={<Layers size={16} />} label="Batch" onClick={() => setOverlay(overlay === 'batch' ? 'none' : 'batch')} active={overlay === 'batch'} compact={iconOnly} />
+              <LabeledButton icon={<RefreshCcw size={16} />} label="Convert" onClick={() => setOverlay(overlay === 'convert' ? 'none' : 'convert')} active={overlay === 'convert'} disabled={!canPreflight} compact={iconOnly} />
+              <LabeledButton icon={<Package size={16} />} label="Collect" onClick={() => setShowPackager(true)} compact={iconOnly} />
+              {canArchive && (
+                <LabeledButton icon={<Archive size={16} />} label="Archive" onClick={handleArchive} compact={iconOnly} />
+              )}
+            </>
+          )}
+          {tucked && (
+            <MoreMenu
+              open={moreOpen}
+              onToggle={() => setMoreOpen(o => !o)}
+              onClose={() => setMoreOpen(false)}
+              items={[
+                { icon: <Layers size={16} />, label: 'Batch', onClick: () => setOverlay(overlay === 'batch' ? 'none' : 'batch'), active: overlay === 'batch' },
+                { icon: <RefreshCcw size={16} />, label: 'Convert', onClick: () => setOverlay(overlay === 'convert' ? 'none' : 'convert'), active: overlay === 'convert', disabled: !canPreflight },
+                { icon: <Package size={16} />, label: 'Collect', onClick: () => setShowPackager(true) },
+                ...(canArchive ? [{ icon: <Archive size={16} />, label: 'Archive', onClick: handleArchive }] : []),
+                'divider' as const,
+                { icon: <LayoutGrid size={16} />, label: 'Grid', onClick: () => setViewMode('grid'), active: viewMode === 'grid' },
+                { icon: <List size={16} />, label: 'List', onClick: () => setViewMode('list'), active: viewMode === 'list' },
+              ]}
+            />
           )}
         </div>
 
@@ -141,9 +201,10 @@ export function Toolbar() {
             <div className="w-px h-7 bg-border flex-shrink-0" style={{ margin: '0 10px' }} />
             <button
               onClick={() => setShowSendEmail(true)}
-              className="flex items-center rounded-lg transition-colors"
+              className="flex items-center rounded-lg transition-colors flex-shrink-0"
+              title="Send"
               style={{
-                gap: 6, padding: '6px 16px', fontSize: 13, fontWeight: 600,
+                gap: 6, padding: tucked ? '6px 10px' : '6px 16px', fontSize: 13, fontWeight: 600, whiteSpace: 'nowrap',
                 background: 'rgba(110,200,200,0.1)', color: 'var(--th-accent)', border: '1px solid rgba(110,200,200,0.3)',
                 cursor: 'pointer',
               }}
@@ -156,12 +217,13 @@ export function Toolbar() {
           </>
         )}
 
-        <div className="flex-1" />
+        <div className="flex-1" style={{ minWidth: 8 }} />
 
-        {/* View mode + size slider */}
-        <div className="flex items-center" style={{ gap: 4 }}>
-          <LabeledButton icon={<LayoutGrid size={16} />} label="Grid" onClick={() => setViewMode('grid')} active={viewMode === 'grid'} />
-          <LabeledButton icon={<List size={16} />} label="List" onClick={() => setViewMode('list')} active={viewMode === 'list'} />
+        {/* View mode + size slider — in the "⋯" menu when the window is narrow */}
+        {!tucked && (
+        <div className="flex items-center flex-shrink-0" style={{ gap: 4 }}>
+          <LabeledButton icon={<LayoutGrid size={16} />} label="Grid" onClick={() => setViewMode('grid')} active={viewMode === 'grid'} compact={iconOnly} />
+          <LabeledButton icon={<List size={16} />} label="List" onClick={() => setViewMode('list')} active={viewMode === 'list'} compact={iconOnly} />
           {viewMode === 'grid' && (
             <input
               type="range"
@@ -175,11 +237,12 @@ export function Toolbar() {
             />
           )}
         </div>
+        )}
 
         <div className="w-px h-7 bg-border flex-shrink-0" style={{ margin: '0 10px' }} />
 
         {/* Inspector toggle */}
-        <LabeledButton icon={<PanelRight size={16} />} label="Inspector" onClick={() => setShowInspector(!showInspector)} active={showInspector} />
+        <LabeledButton icon={<PanelRight size={16} />} label="Inspector" onClick={() => setShowInspector(!showInspector)} active={showInspector} compact={iconOnly} />
       </div>
 
       {/* Divider */}
@@ -303,17 +366,20 @@ function ToolbarButton({ icon, onClick, disabled, active, accent, title }: {
   )
 }
 
-function LabeledButton({ icon, label, onClick, disabled, active, accent }: {
+function LabeledButton({ icon, label, onClick, disabled, active, accent, compact }: {
   icon: React.ReactNode
   label: string
   onClick: () => void
   disabled?: boolean
   active?: boolean
   accent?: boolean
+  /** Icon only — the name moves to the hover tooltip. */
+  compact?: boolean
 }) {
   return (
     <button
-      className={`flex items-center rounded-lg transition-colors ${
+      title={compact ? label : undefined}
+      className={`flex items-center flex-shrink-0 rounded-lg transition-colors ${
         disabled
           ? 'text-text-muted cursor-not-allowed'
           : active
@@ -322,13 +388,88 @@ function LabeledButton({ icon, label, onClick, disabled, active, accent }: {
               ? 'text-accent hover:bg-bg-hover'
               : 'text-text-secondary hover:text-text-primary hover:bg-bg-hover'
       }`}
-      style={{ gap: 6, padding: '6px 12px', fontSize: 13 }}
+      style={{ gap: 6, padding: compact ? '6px 9px' : '6px 12px', fontSize: 13, whiteSpace: 'nowrap' }}
       onClick={onClick}
       disabled={disabled}
     >
       {icon}
-      <span>{label}</span>
+      {!compact && <span>{label}</span>}
     </button>
+  )
+}
+
+type MoreItem = { icon: React.ReactNode; label: string; onClick: () => void; active?: boolean; disabled?: boolean }
+
+/** The "⋯" button and its menu: where the less-used tools go when the window is too narrow for them. */
+function MoreMenu({ open, onToggle, onClose, items }: {
+  open: boolean
+  onToggle: () => void
+  onClose: () => void
+  items: (MoreItem | 'divider')[]
+}) {
+  const btnRef = useRef<HTMLButtonElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!open) return
+    const onDown = (e: MouseEvent) => {
+      if (btnRef.current?.contains(e.target as Node)) return
+      if (menuRef.current?.contains(e.target as Node)) return
+      onClose()
+    }
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }
+    document.addEventListener('mousedown', onDown, true)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDown, true)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [open, onClose])
+
+  const rect = open ? btnRef.current?.getBoundingClientRect() : undefined
+  return (
+    <>
+      <button
+        ref={btnRef}
+        title="More tools"
+        onClick={onToggle}
+        className={`flex items-center flex-shrink-0 rounded-lg transition-colors ${
+          open ? 'text-accent bg-bg-active' : 'text-text-secondary hover:text-text-primary hover:bg-bg-hover'
+        }`}
+        style={{ padding: '6px 9px' }}
+      >
+        <Ellipsis size={16} />
+      </button>
+      {open && rect && createPortal(
+        <div ref={menuRef} style={{
+          position: 'fixed',
+          top: rect.bottom + 6,
+          left: Math.min(rect.left, window.innerWidth - 210),
+          width: 200, zIndex: 9999, padding: 6,
+          background: 'var(--th-bg-secondary)', border: '1px solid var(--th-border)', borderRadius: 10,
+          boxShadow: '0 12px 40px rgba(0,0,0,0.35)',
+        }}>
+          {items.map((it, i) => it === 'divider'
+            ? <div key={'d' + i} style={{ height: 1, background: 'var(--th-border)', margin: '6px 4px' }} />
+            : (
+              <button
+                key={it.label}
+                disabled={it.disabled}
+                onClick={() => { it.onClick(); onClose() }}
+                className={`w-full flex items-center rounded-lg transition-colors ${
+                  it.disabled ? 'text-text-muted cursor-not-allowed'
+                    : it.active ? 'text-accent bg-bg-active'
+                      : 'text-text-secondary hover:text-text-primary hover:bg-bg-hover'
+                }`}
+                style={{ gap: 10, padding: '8px 12px', fontSize: 13, textAlign: 'left' }}
+              >
+                {it.icon}
+                <span>{it.label}</span>
+              </button>
+            ))}
+        </div>,
+        document.body
+      )}
+    </>
   )
 }
 
