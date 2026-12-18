@@ -1,6 +1,6 @@
 {
   "name": "presskit",
-  "version": "2.3.58",
+  "version": "2.3.59",
   "description": "PressKit - Print & Design File Manager",
   "main": "./out/main/index.js",
   "scripts": {
