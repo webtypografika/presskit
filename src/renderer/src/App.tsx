@@ -313,6 +313,10 @@ export default function App() {
       if (existing) {
         useAppStore.getState().setActiveTab(existing.id)
         if (norm(existing.currentPath) !== target) useAppStore.getState().navigateTo(path)
+        // Already on this folder: PressCal sends this right after it writes a file here (an
+        // export, a cut file), so the listing must be read again. Switching to the tab alone
+        // left the new file unseen until a manual refresh (George 30/12/2026).
+        else void useAppStore.getState().refreshDirectory()
       } else {
         useAppStore.getState().addTab(path)
       }
