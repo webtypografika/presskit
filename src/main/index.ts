@@ -1942,6 +1942,13 @@ function startFileServer(): void {
                protocol, so a number this build will not run is said out loud rather than quietly
                becoming one pass. */
             passes: body.passes,
+            /* 🔴 ONLY A LITERAL 'skip' SKIPS THE LINE CHECK, and PressCal sends it
+               only after the operator has been shown a refusal naming the actual
+               measurements and has pressed a second, separate button. Anything else
+               here - absent, misspelt, true, 1 - measures the line, which is the
+               side to fail on. `checkLine` in skycut-engine.ts records the two
+               sheets this cost on 30/12/2026. */
+            lineCheck: body.lineCheck === 'skip' ? 'skip' : 'require',
           })
           res.writeHead(200, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify(result))

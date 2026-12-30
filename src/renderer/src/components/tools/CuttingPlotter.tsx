@@ -330,6 +330,13 @@ const REFUSAL_TEXT: Record<string, string> = {
   planTokenMismatch: 'Nothing was sent: this is not the job whose footprint was shown. The file, the machine or the mode changed. Plan it again and re-read the millimetres.',
   connectTimeout: 'The machine did not answer the connection in time. Nothing was sent.',
   connectFailed: 'Could not reach the machine. Nothing was sent.',
+  /* The detail string carries the measurements - how many connections opened, how
+     slow the slowest was, whether a held one dropped - and the engine's own
+     message says it in sentences. This line is the headline above that. */
+  /* The engine's own message carries the measurements and the remedy and is shown
+     under this headline; it also says whether the head was down. Keep this a
+     headline only - it must not out-claim the measurement behind it. */
+  lineUnreliable: 'The line to the machine is not good enough right now to carry a whole job. Nothing was sent.',
   writeTimeout: 'The connection stopped draining partway. The machine keeps whatever it already received.',
   writeFailed: 'The connection failed partway. The machine keeps whatever it already received.',
   socketClosedEarly: 'The machine closed the connection partway. It keeps whatever it already received.',
@@ -897,7 +904,13 @@ export function CuttingPlotter(): React.ReactNode {
     setArming(false)
   }, [selected, activeMachine, mode, spec, head, headMismatch, quoteMismatch, quoteAcked])
 
-  const doSend = useCallback(async () => {
+  /* 🔴 AN OPTIONS OBJECT, NOT A POSITIONAL FLAG: this is called from onClick in
+     one place and from the override button in another, and a positional boolean
+     would arrive as the MouseEvent - the check would be off on every ordinary
+     press of Send. */
+  const doSend = useCallback(async (runOpts?: { skipLineCheck?: boolean }) => {
+    const skipLine = runOpts?.skipLineCheck === true
+    let sent: SkycutSendResult | null = null
     if (!armed || !selected) return
     setSending(true)
     setProgress(null)
@@ -910,10 +923,16 @@ export function CuttingPlotter(): React.ReactNode {
       const r = await api().send(
         selected,
         armed.machine.id.startsWith('file:') ? null : armed.machine.id,
-        { mode, bladeConfirmed: spec.headDown ? head === 'pen' || head === 'blade' : undefined },
+        {
+          mode,
+          bladeConfirmed: spec.headDown ? head === 'pen' || head === 'blade' : undefined,
+          /* Only ever 'skip' on a second, deliberate press - see `lineRefused`. */
+          ...(skipLine ? { lineCheck: 'skip' } : {}),
+        },
         armed.planToken,
       )
       setResult(r)
+      sent = r
     } catch (e) {
       setResult({
         ok: false, sendId: '', chunksSent: 0, chunkTotal: 0, bytesSent: 0, byteTotal: 0,
@@ -923,9 +942,14 @@ export function CuttingPlotter(): React.ReactNode {
       })
     }
     setSending(false)
-    /* 🔴 One plan, one send. The token is spent: sending the same job again
-       means reading the footprint again. */
-    setArmed(null)
+    /* 🔴 ONE PLAN, ONE SEND — the token is spent and the footprint must be read
+       again. The ONE exception is a line refusal: nothing was sent, no socket to
+       the machine was ever opened, the file on disk has not moved and the
+       footprint on screen is still this job's. Spending the token there would
+       make the owner re-read a measurement that never changed, to get at a
+       decision that is his. */
+    const lineRefused = !skipLine && (sent?.refusals ?? []).some((x) => x.code === 'lineUnreliable')
+    if (!lineRefused) setArmed(null)
   }, [armed, activeMachine, selected, mode, spec, head])
 
   const stop = useCallback(async () => {
@@ -1733,6 +1757,23 @@ export function CuttingPlotter(): React.ReactNode {
           {result.refusals.length > 0 && !result.stopped && (
             <Reasons tone="refusal" title="Why" items={result.refusals} table={REFUSAL_TEXT} />
           )}
+          {/* 🔴 THE OWNER DECIDES, AND BEFORE THIS THE TAB WAS A DEAD END. The
+              message above has already stated, in milliseconds, what is wrong
+              with the link and what it usually costs. Having read that, he is
+              entitled to put the cheapest sheet on and try anyway. A second,
+              separate press; never a default; never remembered; and only on a
+              line refusal - a dead address has nothing to get past, and
+              `armed` is still the plan this refusal belongs to, because the
+              send never opened a socket. */}
+          {!result.ok && !result.stopped && armed && !sending
+            && result.refusals.some((x) => x.code === 'lineUnreliable') && (
+            <button
+              onClick={() => void doSend({ skipLineCheck: true })}
+              style={{ ...btn, width: '100%', justifyContent: 'center', color: WARN, borderColor: 'rgba(245,158,11,0.35)' }}
+            >
+              <TriangleAlert size={14} /> Send it anyway, without testing the line
+            </button>
+          )}
         </div>
       )}
 
@@ -1753,8 +1794,13 @@ export function CuttingPlotter(): React.ReactNode {
         }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10 }}>
             <LoaderCircle size={16} style={{ color: 'var(--th-accent)', animation: 'spin 1s linear infinite' }} />
+            {/* 🔴 THE HEADLINE HAS TO BE TRUE AT THE MOMENT IT IS ON SCREEN.
+                During the line check nothing has been sent, no socket to the
+                machine is open, and the machine holds nothing - so the card does
+                not say "sending", and the footnote about what the machine will
+                finish is suppressed with it. */}
             <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--th-text-primary, #e2e8f0)' }}>
-              Sending to the cutter...
+              {progress.phase === 'checking' ? 'Testing the line - nothing sent yet...' : 'Sending to the cutter...'}
             </span>
           </div>
           <div style={{ fontSize: 12, color: 'var(--th-text-secondary, #94a3b8)', marginBottom: 8, lineHeight: 1.5 }}>
@@ -1786,8 +1832,9 @@ export function CuttingPlotter(): React.ReactNode {
             <CircleStop size={14} /> Stop sending
           </button>
           <div style={{ fontSize: 11, color: 'var(--th-text-muted, #64748b)', marginTop: 6, lineHeight: 1.5 }}>
-            That only stops the rest of the stream leaving PressKit. Whatever the machine
-            already has, it will finish - stop the machine at the machine.
+            {progress.phase === 'checking'
+              ? 'Nothing has reached the machine yet, so stopping now leaves it with nothing.'
+              : 'That only stops the rest of the stream leaving PressKit. Whatever the machine already has, it will finish - stop the machine at the machine.'}
           </div>
         </div>
       )}

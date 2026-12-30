@@ -122,6 +122,40 @@ function startFakeMachine() {
 
 const machine = await startFakeMachine()
 
+/* 🔴 THE FRIENDLY FAKE IS NOT ENOUGH, AND THAT IS WHY A BUG SHIPPED TO REVIEW.
+   `startFakeMachine` answers every connection at once and keeps it, so the hold
+   leg of `checkLine` could only ever take its happy path - which is how a version
+   that scored a connection that NEVER OPENED as "survived" passed this whole
+   suite. These two make the far end behave the way a sick link and a terse
+   bridge actually do. Both are on 127.0.0.1 with an OS-chosen port; the owner's
+   machine, which has a knife in it, is never contacted by anything in this file.
+
+   `afterNth`: the first N connections are served normally - those are
+   `checkLine`'s timed attempts - and every one after that, which is the HELD
+   connection, gets the rude treatment. */
+function startRudeMachine(how, afterNth) {
+  let n = 0
+  const server = createServer((socket) => {
+    n++
+    socket.on('error', () => {})
+    if (n <= afterNth) {
+      /* Served normally: accepted, nothing written back, held. */
+      return
+    }
+    /* 🔴 `resetAndDestroy`, NOT `destroy`. On loopback a plain destroy() is seen by
+       the client as an ordinary close, so the first version of this test produced
+       'closedByPeer' and proved nothing. This sends a real RST, which is what a
+       bridge dropping a connection mid-air actually looks like. */
+    if (how === 'reset') socket.resetAndDestroy()
+    else socket.end()                        /* clean FIN -> not a fault */
+  })
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }))
+  })
+}
+const rudeReset = await startRudeMachine('reset', 4)
+const rudeClose = await startRudeMachine('close', 4)
+
 // ─── A fixture whose byte count can be predicted on paper ──────────────────
 
 /* 200 small rectangles on a 330 × 487 sheet: straight lines only, so no
@@ -321,7 +355,13 @@ const t0 = Date.now()
 const result = await call('skycut:send', cutPath, 'loopback-d60', { mode: 'cut', bladeConfirmed: true }, p.planToken)
 const wall = Date.now() - t0
 
-const conn = machine.connections[connIndex]
+/* 🔴 THE JOB'S SOCKET IS THE LAST ONE OPENED, NOT THE FIRST. Since 30/12/2026
+   every send measures the line first (see section 13), which opens several
+   connections and writes nothing down any of them. That measurement finishes
+   before the send connects, so the stream is always on the last socket - and
+   the ones before it are themselves worth asserting about. */
+const preflight = machine.connections.slice(connIndex, -1)
+const conn = machine.connections[machine.connections.length - 1]
 const got = conn.chunks.map((c) => c.text).join('')
 const gaps = conn.chunks.slice(1).map((c, i) => c.at - conn.chunks[i].at)
 
@@ -332,7 +372,7 @@ console.log(`  elapsed (engine)       ${result.elapsedMs} ms`)
 console.log(`  elapsed (wall clock)   ${wall} ms`)
 console.log(`  message                ${result.message}`)
 console.log(`\n  what the fake machine received:`)
-console.log(`    connections opened   ${machine.connections.length - connIndex}`)
+console.log(`    connections opened   ${machine.connections.length - connIndex} (${preflight.length} of them the line check, writing nothing)`)
 console.log(`    data events          ${conn.chunks.length}`)
 console.log(`    bytes                ${conn.bytes}`)
 console.log(`    sizes                ${conn.chunks.map((c) => c.bytes).join(', ')}`)
@@ -342,7 +382,14 @@ console.log(`    last 40 bytes        ${got.slice(-40)}`)
 console.log(`    bytes it sent back   0 (it is a fake machine, and the real one never answers either)`)
 
 expect(result.ok, 'the send reports ok')
-expect(machine.connections.length - connIndex === 1, 'exactly one TCP connection for the job')
+const carriers = machine.connections.slice(connIndex).filter((c) => c.bytes > 0)
+expect(carriers.length === 1 && carriers[0] === conn, 'exactly one TCP connection carried the job', `${carriers.length} carried bytes`)
+expect(preflight.length > 0, 'the line check ran first', `${preflight.length} connections before the stream`)
+expect(
+  preflight.every((c) => c.bytes === 0),
+  '🔴 SAFETY: the line check wrote ZERO bytes',
+  `${preflight.reduce((n, c) => n + c.bytes, 0)} bytes`,
+)
 expect(conn.bytes === p.byteLength, 'every byte of the stream arrived', `${conn.bytes} of ${p.byteLength}`)
 expect(result.bytesSent === p.byteLength, 'the engine counted the same bytes')
 expect(result.chunksSent === p.chunkCount, 'every chunk was written')
@@ -401,7 +448,11 @@ const replanned = await call('skycut:planJob', cutPath, 'loopback-d60', { mode: 
 const stopIndex = machine.connections.length
 progress.length = 0
 
-const sending = call('skycut:send', cutPath, 'loopback-d60', { mode: 'cut', bladeConfirmed: true }, replanned.planned.planToken)
+/* `lineCheck: 'skip'` because THIS section is about the stop, and the stop has
+   to land in the middle of the STREAM. With the check on, a stop pressed after
+   a second lands during the measurement instead - which is honoured, and is
+   section 13's business, not this one's. */
+const sending = call('skycut:send', cutPath, 'loopback-d60', { mode: 'cut', bladeConfirmed: true, lineCheck: 'skip' }, replanned.planned.planToken)
 
 /* Let three chunks go, then stop — which is roughly how long a human takes. */
 await new Promise((r) => setTimeout(r, 1100))
@@ -477,7 +528,9 @@ expect(
   /head never comes down/i.test(travelPlan.planned.description.join('\n')),
   'the plan tells the operator the head never comes down',
 )
-const travelSend = await call('skycut:send', cutPath, 'loopback-d60', { mode: 'travelOnly' }, travelPlan.planned.planToken)
+/* Skipped for the same reason as section 6: what is under test here is the
+   BYTES, and the pre-flight sockets would only shift the bookkeeping. */
+const travelSend = await call('skycut:send', cutPath, 'loopback-d60', { mode: 'travelOnly', lineCheck: 'skip' }, travelPlan.planned.planToken)
 const travelGot = machine.connections[travelIndex].chunks.map((c) => c.text).join('')
 expect(travelSend.ok, 'the dry run sends')
 expect(!travelGot.includes('D'), 'not one D command reached the machine')
@@ -674,10 +727,128 @@ expect(
 
 console.log('  (the same check at the protocol boundary is section 11 of scripts/skycut-dry-run.mjs)')
 
+// ─── 13. The line is measured before the job, and a bad line is refused ────
+
+/* 🔴 THE EVENING THIS SECTION IS ABOUT. On 30/12/2026 two jobs were sent down a
+   link that was losing most of its packets. Both died partway. Each left
+   printed vinyl half cut on the bed and the machine frozen holding half a
+   stream - and because this machine never answers, nothing in PressKit knew, so
+   the operator resent into a hung machine. Since then every send measures the
+   line first, and writes NOT ONE BYTE while doing it. */
+rule('13. THE LINE CHECK — measured before the job, zero bytes, a bad line refused')
+
+const lineIndex = machine.connections.length
+const line = await call('skycut:checkLine', 'loopback-d60')
+const lineConns = machine.connections.slice(lineIndex)
+
+console.log(`  verdict                ${line.verdict}`)
+console.log(`  connections opened     ${line.opened} of ${line.attempts}`)
+console.log(`  handshakes             ${line.openMs.map((m) => `${m} ms`).join(', ')}`)
+console.log(`  a held connection      ${line.heldOutcome} after ${line.heldMs} ms`)
+console.log(`  bytes it wrote         ${lineConns.reduce((n, c) => n + c.bytes, 0)}`)
+console.log(`  message                ${line.message}`)
+
+expect(line.verdict === 'healthy', 'loopback measures as a healthy line', line.verdict)
+expect(lineConns.length > 1, 'it opens more than one connection', `${lineConns.length}`)
+expect(
+  lineConns.every((c) => c.bytes === 0),
+  '🔴 SAFETY: the line check wrote ZERO bytes',
+  `${lineConns.reduce((n, c) => n + c.bytes, 0)} bytes arrived`,
+)
+expect(line.openMs.length === line.opened, 'every connection that opened is timed')
+expect(line.heldOutcome === 'survived', 'the held connection survived the window', line.heldOutcome)
+/* 🔴 UPTIME, NOT OPEN-PLUS-HOLD. Measured from the handshake, so "stayed up for
+   Ns" is seconds the connection actually existed. The first version measured
+   from before `createConnection`, so a socket that opened at 3.9 s and dropped
+   at 3.95 s was reported as "closed after 4.0s". */
+/* The window timer is set from socket creation and timers overshoot, so uptime is
+   about holdMs; the property under test is that it is UPTIME and not open+hold. */
+expect(line.heldMs <= 4000 + 300, 'uptime is about the hold window, not more', `${line.heldMs} ms`)
+expect(line.heldOpenMs !== null && line.heldOpenMs < 500, 'and the open time is recorded separately',
+  `opened in ${line.heldOpenMs} ms`)
+expect(/Nothing was sent/.test(line.message), 'the message says nothing was sent')
+expect(
+  /not that the machine is loaded or ready/.test(line.message),
+  'and it claims no readiness it cannot know',
+)
+
+/* The same instrument against an address with nothing behind it. */
+const deadLine = await call('skycut:checkLine', 'closed-port')
+console.log(`  a dead address         ${deadLine.verdict} — ${deadLine.message}`)
+expect(deadLine.verdict === 'dead', 'a closed port measures as dead', deadLine.verdict)
+expect(deadLine.opened === 0, 'nothing opened')
+/* Four six-second timeouts is 24 seconds of an operator watching nothing. Two
+   is enough to say nobody is answering. */
+expect(deadLine.attempts <= 2, 'and it gives up after two tries, not four', `${deadLine.attempts}`)
+expect(
+  deadLine.refusals.some((r) => r.code === 'connectTimeout' || r.code === 'connectFailed'),
+  'the refusal names the socket',
+  deadLine.refusals.map((r) => r.code).join(', '),
+)
+
+/* 🔴 THE HOLD MUST BE ABLE TO FAIL — this is the regression that got through.
+   A version of `checkLine` whose hold timer fired 'survived' unconditionally
+   scored a connection that never opened as the BEST case, so the phase was
+   structurally incapable of reporting the very fault it exists to catch. The
+   friendly fake machine could never show it. This one resets the fifth
+   connection, which is the held one. */
+await call('skycut:saveMachine', {
+  ...d60, id: 'rude-reset', label: 'Resets the held connection',
+  host: '127.0.0.1', port: rudeReset.port, connectTimeoutMs: 2000, writeTimeoutMs: 2000,
+})
+const resetLine = await call('skycut:checkLine', 'rude-reset')
+console.log(`  held connection reset  ${resetLine.verdict} / ${resetLine.heldOutcome} — ${resetLine.message}`)
+expect(resetLine.opened === resetLine.attempts, 'its timed attempts all opened', `${resetLine.opened}/${resetLine.attempts}`)
+expect(resetLine.heldOutcome === 'failed', '🔴 the held connection is scored as FAILED', resetLine.heldOutcome)
+expect(resetLine.heldSurvived === false, 'and not as survived')
+expect(resetLine.verdict === 'shaky', 'so the line is refused', resetLine.verdict)
+expect(
+  resetLine.refusals.some((r) => r.code === 'lineUnreliable'),
+  'by name',
+  resetLine.refusals.map((r) => r.code).join(', '),
+)
+expect(!/stayed up/.test(resetLine.message), '🔴 and the message never claims it stayed up')
+expect(/2.4 GHz/.test(resetLine.message), 'the message says what the operator can try')
+
+/* 🔴 AND IT MUST NOT FAIL ON A FAR END THAT IS MERELY TERSE. A machine, bridge or
+   firewall is entitled to drop an idle socket with nothing on it. If that counted
+   against the line, every job would be refused the day the far end changed its
+   mind - a build that stops the shop. */
+await call('skycut:saveMachine', {
+  ...d60, id: 'rude-close', label: 'Closes the held connection cleanly',
+  host: '127.0.0.1', port: rudeClose.port, connectTimeoutMs: 2000, writeTimeoutMs: 2000,
+})
+const closeLine = await call('skycut:checkLine', 'rude-close')
+console.log(`  held connection closed ${closeLine.verdict} / ${closeLine.heldOutcome} — ${closeLine.message}`)
+expect(closeLine.heldOutcome === 'closedByPeer', 'a clean close is recorded as such', closeLine.heldOutcome)
+expect(closeLine.verdict === 'healthy', '🔴 and does NOT veto the job', closeLine.verdict)
+expect(!/stayed up/.test(closeLine.message), 'the message does not claim it stayed up either')
+expect(closeLine.heldMs >= 0 && closeLine.heldOpenMs !== null, 'uptime and open time are both recorded',
+  `up ${closeLine.heldMs} ms, opened in ${closeLine.heldOpenMs} ms`)
+
+/* 🔴 AND IT ACTUALLY STOPS A SEND — the whole point. */
+const guardedPlan = await call('skycut:planJob', cutPath, 'closed-port', { mode: 'cut', bladeConfirmed: true })
+const guardedIndex = machine.connections.length
+const guarded = await call(
+  'skycut:send',
+  cutPath,
+  'closed-port',
+  { mode: 'cut', bladeConfirmed: true },
+  guardedPlan.ok ? guardedPlan.planned.planToken : 'x',
+)
+expect(!guarded.ok, 'a send down a dead line is refused')
+expect(guarded.bytesSent === 0, 'and not one byte left PressKit')
+expect(
+  machine.connections.slice(guardedIndex).every((c) => c.bytes === 0),
+  'nor reached the fake machine',
+)
+
 // ─── Done ──────────────────────────────────────────────────────────────────
 
 rule(failures === 0 ? 'ALL CHECKS PASSED' : `${failures} CHECK(S) FAILED`)
 
 machine.server.close()
+rudeReset.server.close()
+rudeClose.server.close()
 await rm(work, { recursive: true, force: true })
 process.exit(failures === 0 ? 0 : 1)

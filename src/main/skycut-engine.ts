@@ -101,6 +101,7 @@ import {
   SKYCUT_MARK_ARG_ORDERS,
   isSkycutAxisConvention,
   isSkycutMarkArgOrder,
+  skycutModeIsHeadDown,
   type SkycutMachine,
   type SkycutEmitMode,
   type SkycutPlan,
@@ -153,7 +154,18 @@ export interface SkycutMachineRecord extends SkycutMachine {
 const TRANSPORT_DEFAULTS = {
   host: '',
   port: 8080,
-  connectTimeoutMs: 5000,
+  /* 🔴 20 s, NOT 5 s, AND THE REASON IS A MEASUREMENT. 30/12/2026: his wireless
+   * link degraded badly (a media player and Bluetooth headphones had joined the
+   * 2.4 GHz band the machine is stuck on). Timed TCP opens to the real D60 that
+   * evening ranged from 12 ms to 15 SECONDS — the same machine, minutes apart.
+   * At the old 5 s the app gave up on a machine that was there and answering,
+   * and the operator read "could not reach" and went hunting a fault that did
+   * not exist. Patience is free; a wrong diagnosis is not.
+   *
+   * This is not a licence to send down a bad line: `checkLine` runs first and
+   * refuses a line this slow outright. The long timeout is for the case where
+   * the line passed the check and then takes its time on the real connection. */
+  connectTimeoutMs: 20000,
   writeTimeoutMs: 10000,
 } as const
 
@@ -207,6 +219,10 @@ export type SkycutTransportRefusalCode =
   | 'writeTimeout'
   | 'writeFailed'
   | 'socketClosedEarly'
+  /* The line answered, but not well enough to carry a job to the end. Measured
+     before a single byte is sent, and the only refusal here that is about the
+     QUALITY of the path rather than its existence. See `checkLine`. */
+  | 'lineUnreliable'
   /* ── The send itself ── */
   /* One stream per machine at a time. Two interleaved streams down one socket
      are not two jobs, they are garbage coordinates. */
@@ -494,6 +510,14 @@ export async function cutFromFile(
     chunks: built.chunks,
     byteTotal: built.planned.byteLength,
     footprintLine,
+    headDown: skycutModeIsHeadDown(built.planned.mode),
+    /* 🔴 THIS IS THE PATH THAT MATTERS MOST. Every cut the owner sends comes
+     * through here — he presses Cut on the montage in PressCal and PressKit
+     * never shows him a screen. So this is where a sick line silently turns
+     * into a half-cut sheet, and it is where the check earns its keep.
+     * Default stands unless PressCal explicitly says 'skip', which it should
+     * only do after showing the operator why the line was refused. */
+    lineCheck: options?.lineCheck === 'skip' ? 'skip' : 'require',
     /* No renderer asked for this one, so there is nobody to stream progress to. The send is still
        tracked in `activeSends`, so a PressKit window that is open can still stop it. */
   })
@@ -754,6 +778,10 @@ export interface SkycutSendOptions {
      Passed through UNVALIDATED on purpose: the protocol refuses a count it will not run, by name,
      and a second opinion here is a second place to disagree. */
   passes?: number
+  /* Absent means 'require', which is what every ordinary send uses: measure the
+     line first and refuse a bad one. 'skip' is the operator's own informed
+     override and is never defaulted or remembered — see `sendStreamToMachine`. */
+  lineCheck?: 'require' | 'skip'
 }
 
 /* Shared by `planJob` and `send`, so the send cannot possibly plan differently
@@ -970,13 +998,390 @@ export function probeMachine(machine: SkycutMachineRecord): Promise<SkycutProbeR
   })
 }
 
+// ─── Is the line good enough to carry a whole job? ──────────────────────────
+
+export interface SkycutLineCheck {
+  /* How many times we tried to open a connection, and how many opened. */
+  attempts: number
+  opened: number
+  /* Milliseconds to the handshake, one entry per attempt THAT OPENED, in order.
+     An attempt that timed out contributes nothing here and one to `attempts`. */
+  openMs: number[]
+  /* What became of a freshly opened connection, written to with nothing at all,
+     that was held rather than closed.
+       survived     — it opened, and was still up when the hold window ended.
+                      The good case, and the ONLY one that may be described to
+                      the operator as having stayed up.
+       closedByPeer — it opened, then the far end closed it cleanly. 🔴 NOT A
+                      FAULT and it must never veto a job: a machine, a bridge or
+                      a firewall is entitled to drop an idle socket with nothing
+                      on it, and plenty do. His own D60 held 15 s on 30/12, so
+                      this is not the ordinary case here — but a build that
+                      refuses every job the day the far end changes its mind
+                      about idle sockets is a build that stops the shop.
+       neverOpened  — 🔴 THE WINDOW EXPIRED WITH NO HANDSHAKE AT ALL. This is a
+                      fault, and it is the one this whole check exists to catch:
+                      a connection that hangs in SYN_SENT is exactly what a
+                      congested 2.4 GHz link produces. The first version of this
+                      code scored it as `survived` — the timer fired the GOOD
+                      outcome unconditionally — so the hold phase was incapable
+                      of ever failing on the symptom it was written for, and the
+                      message told the operator a connection "stayed up for 4s"
+                      when none had ever been established. Four independent
+                      reviewers found it before it shipped; nobody found it by
+                      running the code, because the fake machine in the loopback
+                      test always answers at once.
+       failed       — it errored or was reset. That IS the line. */
+  heldSurvived: boolean
+  heldOutcome: 'survived' | 'closedByPeer' | 'neverOpened' | 'failed'
+  /* 🔴 REAL UPTIME — measured from the HANDSHAKE, not from before the socket was
+     created, so "stayed up for Ns" is seconds the connection actually existed.
+     0 when it never opened. */
+  heldMs: number
+  /* How long the held connection took to open; null if it never did. */
+  heldOpenMs: number | null
+  verdict: 'healthy' | 'shaky' | 'dead'
+  /* The operator pressed stop while the check was running. Nothing reached a
+     conclusion and, as always here, nothing was sent. */
+  stopped: boolean
+  /* Operator-facing, already in plain words, rendered as-is. */
+  message: string
+  refusals: SkycutEngineRefusal[]
+}
+
+/* How the check is run. Deliberately NOT taken from the machine card: the card's
+   `connectTimeoutMs` is how patient the real send should be, which after
+   30/12/2026 is 20 s — far too long to repeat four times while an operator
+   waits for a verdict. These are the measuring instrument's own settings. */
+const LINE_CHECK = {
+  attempts: 4,
+  /* Per attempt. 🔴 THIS IS DELIBERATELY SHORTER THAN THE SEND'S OWN 20 s, and
+     the gap is not an oversight. A link whose opens run past 6 s is not fit to
+     carry a job — the 629 stream needed ~13 s on the wire, and a line that slow
+     dies partway — so abandoning the attempt is right. What must NOT happen is
+     calling that silence "the machine is off", which is the very misdiagnosis
+     the 20 s was raised to end. So the all-timed-out branch below reports a slow
+     link as SHAKY, names congestion as a cause, and leaves the owner his
+     override; `dead` is reserved for a socket that actively refused. */
+  attemptTimeoutMs: 6000,
+  /* A fresh connection is then held open, with ZERO bytes written, to see
+     whether it survives. The 629 job needed roughly 13 s on the wire; 4 s is a
+     cheap sample of the same question and does not make the operator wait. */
+  holdMs: 4000,
+  /* The bar for "healthy". A sound link to this machine opened in 9-17 ms on
+     21/12 and again on 30/12 once the interferers were off. One second is two
+     orders of magnitude slower than that and still an order of magnitude faster
+     than any of the failures — a deliberately wide empty gap, so this threshold
+     does not need re-tuning every time the shop changes. */
+  healthyOpenMs: 1000,
+  /* How often the hold looks to see whether the operator pressed stop. */
+  stopPollMs: 200,
+} as const
+
+/* 🔴 WHAT THE OPERATOR CAN ACTUALLY DO ABOUT IT. Appended to every refusal about
+   line quality, because a refusal that does not say what to try next is half a
+   message. The band is not a guess: the D60's radio is 2.4 GHz only, stated in
+   as many words in the manufacturer's own appendix, and the two devices that
+   broke it on 30/12 were Bluetooth headphones and a media player. */
+const LINE_REMEDY =
+  ' The cutter talks on 2.4 GHz only, so anything else on that band crowds it — ' +
+  'Bluetooth headphones, a media player, a phone. Switch those off, or move them ' +
+  'away from the machine, then press again.'
+
+/**
+ * Measure the line BEFORE a job goes down it, writing not one byte.
+ *
+ * 🔴 WHY THIS EXISTS, AND IT IS NOT A HYPOTHETICAL. On 30/12/2026 two jobs were
+ * started down a link that was losing most of its packets. Both died partway.
+ * Each left printed vinyl half cut on the bed and the machine frozen holding
+ * half a stream — and because this machine never answers, nothing in PressKit
+ * knew. The operator, reasonably, resent into the frozen machine.
+ *
+ * Everything this does was done by hand that evening, with a socket and a
+ * stopwatch, and it told the truth every time. So it is a measurement, not a
+ * guess: open a connection several times, time each handshake, then hold one
+ * open and see whether it survives. Zero bytes throughout — `end()` with no
+ * argument sends FIN and writes nothing, `destroy()` writes nothing — so this
+ * is safe with a knife fitted and a sheet loaded, exactly like `probeMachine`.
+ *
+ * `shouldStop` and `onSocket` are how "Stop sending" bites DURING the
+ * measurement rather than after it: the caller hands over the live socket so a
+ * stop can destroy it, and the hold polls the flag.
+ *
+ * 🔴 WHAT IT STILL CANNOT TELL YOU. The same limit as `probeMachine`: a healthy
+ * line proves the path is sound, never that the thing on the far end is a
+ * cutter, or loaded, or ready. And a line that is healthy now can rot one
+ * second later — this lowers the odds of a ruined sheet, it does not abolish
+ * them. Say so in the UI; do not let it read as a guarantee.
+ */
+export async function checkLine(
+  machine: SkycutMachineRecord,
+  opts?: { shouldStop?: () => boolean; onSocket?: (s: Socket | null) => void },
+): Promise<SkycutLineCheck> {
+  const shouldStop = opts?.shouldStop ?? ((): boolean => false)
+  const onSocket = opts?.onSocket ?? ((): void => {})
+
+  const addressRefusals = validateAddress(machine)
+  if (addressRefusals.length > 0) {
+    return {
+      attempts: 0,
+      opened: 0,
+      openMs: [],
+      heldSurvived: false,
+      heldOutcome: 'neverOpened',
+      heldMs: 0,
+      heldOpenMs: null,
+      verdict: 'dead',
+      stopped: false,
+      message: 'Cannot test the line: this machine card has no usable address.',
+      refusals: addressRefusals,
+    }
+  }
+
+  const where = `${machine.host.trim()}:${machine.port}`
+  const seconds = (ms: number): string => `${Math.round(ms / 100) / 10}`
+
+  /* One attempt: open, time the handshake, close at once having written nothing.
+     🔴 IT REPORTS WHY IT FAILED, not just that it did. "Nothing answered in
+     time" and "the far end refused the connection" are different faults and send
+     the operator to different places — and a whole evening on 30/12/2026 went
+     into chasing a machine that the app said could not be reached when it was
+     there and answering. A wrong label costs hours. */
+  const attempt = (): Promise<{ ms: number | null; error: string | null }> =>
+    new Promise<{ ms: number | null; error: string | null }>((resolve) => {
+      const started = Date.now()
+      let settled = false
+      const s = createConnection({ host: machine.host.trim(), port: machine.port })
+      onSocket(s)
+      const done = (ms: number | null, error: string | null): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        s.removeAllListeners()
+        s.destroy()
+        onSocket(null)
+        resolve({ ms, error })
+      }
+      /* No error and no time: it simply never answered. */
+      const timer = setTimeout(() => done(null, null), LINE_CHECK.attemptTimeoutMs)
+      s.on('connect', () => {
+        const ms = Date.now() - started
+        s.end() /* ZERO BYTES. */
+        done(ms, null)
+      })
+      s.on('error', (e) => done(null, e.message))
+      /* A stop destroys the socket from outside; `destroy()` emits 'close', not
+         'error', so without this the measurement would sit out its 6 s timer
+         with the operator watching a button that looked ignored. */
+      s.on('close', () => done(null, null))
+    })
+
+  const stoppedResult = (attemptsSoFar: number, opened: number[]): SkycutLineCheck => ({
+    attempts: attemptsSoFar,
+    opened: opened.length,
+    openMs: opened,
+    heldSurvived: false,
+    heldOutcome: 'neverOpened',
+    heldMs: 0,
+    heldOpenMs: null,
+    verdict: 'shaky',
+    stopped: true,
+    message: 'Stopped while the line was being tested. Nothing was sent.',
+    refusals: [refuse('stoppedByOperator', 'during the line check')],
+  })
+
+  const openMs: number[] = []
+  let lastError: string | null = null
+  let attempts = 0
+  for (let i = 0; i < LINE_CHECK.attempts; i++) {
+    if (shouldStop()) return stoppedResult(attempts, openMs)
+    attempts++
+    const { ms, error } = await attempt()
+    if (error !== null) lastError = error
+    if (ms !== null) openMs.push(ms)
+    /* Short circuit on a line that is plainly not answering. Four six-second
+       timeouts is twenty-four seconds of an operator watching nothing; two is
+       enough to hand the machine back. */
+    if (openMs.length === 0 && attempts >= 2) break
+  }
+  if (shouldStop()) return stoppedResult(attempts, openMs)
+
+  if (openMs.length === 0) {
+    /* 🔴 THE CODE AND THE WORDS FOLLOW THE FAULT, and these two are NOT the same
+       fault. A socket that actively refused or could not be routed is a
+       confident diagnosis — something answered "no", or nothing is at that
+       address — so it is `dead`, and PressCal offers no way past it because
+       there is nothing to get past. Silence is not a diagnosis: the machine may
+       be off, or it may be sitting there answering too slowly to catch inside
+       six seconds, and on this link that is a real state with a real cause. So
+       silence is SHAKY — refused, because a job down it would die, but refused
+       with congestion named and the owner's override intact. */
+    const activeFailure = lastError !== null
+    return {
+      attempts,
+      opened: 0,
+      openMs: [],
+      heldSurvived: false,
+      heldOutcome: 'neverOpened',
+      heldMs: 0,
+      heldOpenMs: null,
+      verdict: activeFailure ? 'dead' : 'shaky',
+      stopped: false,
+      message: activeFailure
+        ? `${where} would not accept a connection in ${attempts} tries (${lastError}). ` +
+          'Nothing was sent. Either the machine is off, or nothing is at that address any more.'
+        : `Nothing answered at ${where} inside ${LINE_CHECK.attemptTimeoutMs / 1000} seconds a try, ` +
+          `${attempts} tries. Nothing was sent. Either the machine is off, or it is there and the ` +
+          'link to it is too slow to answer in time — and a job sent down a link that slow would ' +
+          'die partway and leave the material half cut.' +
+          LINE_REMEDY,
+      refusals: [
+        activeFailure
+          ? refuse('connectFailed', `${where}, ${attempts} attempts: ${lastError}`)
+          : refuse('lineUnreliable', `${where}: 0/${attempts} opened inside ${LINE_CHECK.attemptTimeoutMs} ms, no socket error`),
+      ],
+    }
+  }
+
+  /* ── Does a connection survive being held? ── */
+  type HoldOutcome = SkycutLineCheck['heldOutcome'] | 'stopped'
+  const held = await new Promise<{ outcome: HoldOutcome; ms: number; openMs: number | null }>((resolve) => {
+    const started = Date.now()
+    let settled = false
+    let errored = false
+    /* 🔴 THE FLAG THE FIRST VERSION DID NOT HAVE. Without it the window timer
+       fired `survived` for a socket still stuck in SYN_SENT. */
+    let connectedAt: number | null = null
+    const s = createConnection({ host: machine.host.trim(), port: machine.port })
+    onSocket(s)
+    const done = (outcome: HoldOutcome): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      clearInterval(ticker)
+      s.removeAllListeners()
+      s.destroy()
+      onSocket(null)
+      resolve({
+        outcome,
+        /* Uptime, from the handshake. Never from before the socket existed. */
+        ms: connectedAt === null ? 0 : Date.now() - connectedAt,
+        openMs: connectedAt === null ? null : connectedAt - started,
+      })
+    }
+    /* The window expiring is the GOOD outcome only if a handshake ever happened. */
+    const timer = setTimeout(
+      () => done(connectedAt === null ? 'neverOpened' : 'survived'),
+      LINE_CHECK.holdMs,
+    )
+    const ticker = setInterval(() => {
+      if (shouldStop()) done('stopped')
+    }, LINE_CHECK.stopPollMs)
+    s.on('connect', () => {
+      connectedAt = Date.now()
+      /* Held open deliberately. Nothing is written, nothing is read, and the
+         timer above is what ends it. */
+    })
+    /* Node fires 'close' after an error too, so the flag is what tells a clean
+       close from a reset — and only the reset counts. A close before any
+       handshake is not "the peer closed it", it is "it never opened". */
+    s.on('error', () => {
+      errored = true
+      done('failed')
+    })
+    s.on('close', () =>
+      done(errored ? 'failed' : connectedAt === null ? 'neverOpened' : 'closedByPeer'),
+    )
+  })
+
+  if (held.outcome === 'stopped') return stoppedResult(attempts, openMs)
+
+  const slowest = Math.max(...openMs)
+  const allOpened = openMs.length === attempts
+  const fastEnough = slowest <= LINE_CHECK.healthyOpenMs
+  /* Only a hold that OPENED counts as evidence the line is sound. A clean close
+     by the far end is its own business; a reset, or a handshake that never
+     completed, is the line. */
+  const holdOk = held.outcome === 'survived' || held.outcome === 'closedByPeer'
+  const verdict: SkycutLineCheck['verdict'] = allOpened && fastEnough && holdOk ? 'healthy' : 'shaky'
+
+  const timings = openMs.map((m) => `${m} ms`).join(', ')
+  const dropped = attempts - openMs.length
+
+  /* 🔴 THE MESSAGE IS BUILT FROM THE FAULT THAT ACTUALLY FIRED, not from a row of
+     optional clauses. The first version emitted "The ones that did took 1100 ms."
+     with its antecedent sentence suppressed, which is the commonest case of all
+     and read as a non sequitur to the one person who has to act on it. */
+  const faultLine = (): string => {
+    if (dropped > 0) {
+      return `${dropped} of ${attempts} connections never opened; the ones that did took ${timings}. `
+    }
+    if (!fastEnough) {
+      return (
+        `All ${attempts} connections opened, but slowly — ${timings}, ` +
+        'against about 15 ms on a sound link. '
+      )
+    }
+    /* Only the hold failed. */
+    return (
+      `All ${attempts} connections opened quickly (${timings}), but one held open ` +
+      (held.outcome === 'neverOpened'
+        ? `never finished opening inside ${seconds(LINE_CHECK.holdMs)} seconds. `
+        : `failed after ${seconds(held.ms)} seconds. `)
+    )
+  }
+
+  const message =
+    verdict === 'healthy'
+      ? `The line to ${where} looks sound: all ${attempts} connections opened (${timings})` +
+        (held.outcome === 'survived'
+          ? ` and one stayed up for ${seconds(held.ms)} seconds. `
+          : `. A held connection was closed by the machine after ${seconds(held.ms)} seconds, ` +
+            'which is its own business and says nothing about the line. ') +
+        'Nothing was sent. This machine never reports back, so this says the path is ' +
+        'good — not that the machine is loaded or ready.'
+      : `The line to ${where} is not reliable right now. ` +
+        faultLine() +
+        'A job sent down this would very likely die partway and leave the material ' +
+        'half cut with the machine holding half a stream. Nothing was sent.' +
+        LINE_REMEDY
+
+  return {
+    attempts,
+    opened: openMs.length,
+    openMs,
+    heldSurvived: held.outcome === 'survived',
+    heldOutcome: held.outcome,
+    heldMs: held.ms,
+    heldOpenMs: held.openMs,
+    verdict,
+    stopped: false,
+    message,
+    refusals:
+      verdict === 'healthy'
+        ? []
+        : [
+            refuse(
+              'lineUnreliable',
+              `${where}: ${openMs.length}/${attempts} opened, slowest ${slowest} ms, ` +
+                `hold ${held.outcome}` +
+                (held.outcome === 'neverOpened' ? '' : ` after ${held.ms} ms up`),
+            ),
+          ],
+  }
+}
+
 // ─── Sending: one connection per job, chunked, paced, never listened to ─────
 
 export interface SkycutProgress {
   sendId: string
   /* Every phase name is about SENDING. There is deliberately no 'cut', no
      'finished' and no 'complete'. */
-  phase: 'connecting' | 'sending' | 'closing' | 'sent' | 'stopped' | 'failed'
+  /* 'checking' is the line measurement, BEFORE anything is sent. It is its own
+     phase and not a flavour of 'connecting' because the screen must not put the
+     headline "Sending to the cutter" over a moment when nothing has been sent
+     and no socket to the machine is even open. */
+  phase: 'checking' | 'connecting' | 'sending' | 'closing' | 'sent' | 'stopped' | 'failed'
   chunksSent: number
   chunkTotal: number
   bytesSent: number
@@ -1008,6 +1413,12 @@ interface ActiveSend {
   machineId: string
   socket: Socket | null
   stopped: boolean
+  /* 🔴 WHICH IT IS CHANGES WHAT IS TRUE. During 'checking' the machine is
+     receiving nothing, no job socket is even open, and the guard below must not
+     tell a second operator that it "is already receiving a job" — on 30/12 the
+     one thing that cost material was believing the machine held something it
+     did not, so this app does not invent that state anywhere. */
+  phase: 'checking' | 'streaming'
   /* Resolves the current inter-chunk pause early, so "Stop sending" takes effect
      within milliseconds instead of waiting out a 450 ms gap. */
   wake: (() => void) | null
@@ -1103,7 +1514,22 @@ export async function sendStreamToMachine(args: {
   chunks: SkycutChunk[]
   byteTotal: number
   footprintLine: string
+  /* 🔴 DECLARED BY THE CALLER FROM THE MODE TABLE, never recomputed here as
+     `mode !== 'travelOnly'`. It decides one thing only: whether a cut-off
+     partway may be described as having left material part cut. In a head-up run
+     nothing on the bed was touched, and saying otherwise would send the
+     operator to inspect a sheet that is fine. */
+  headDown: boolean
   onProgress?: SkycutProgressSink
+  /* Measure the line before sending, and refuse a bad one. Default — and the
+     only value anything should normally pass — is 'require'.
+     🔴 'skip' EXISTS BECAUSE THE OWNER IS THE OWNER. He said it himself on
+     30/12/2026, about a line this check would refuse: "put the cheapest sheet
+     on and accept the risk". That is a legitimate call and it is his to make,
+     so the UI offers it as a second, deliberate press AFTER the refusal has
+     named the numbers. It must never be the default, never be remembered, and
+     never be reached without the operator having read what is wrong. */
+  lineCheck?: 'require' | 'skip'
 }): Promise<SkycutSendResult> {
   const { machine, chunks, byteTotal } = args
   const chunkTotal = chunks.length
@@ -1128,7 +1554,11 @@ export async function sendStreamToMachine(args: {
         elapsedMs: 0,
         stopped: false,
         refusals: [refuse('sendAlreadyRunning', s.sendId)],
-        message: `${machine.label} is already receiving a job. Nothing was sent.`,
+        message:
+          s.phase === 'streaming'
+            ? `${machine.label} is already receiving a job. Nothing was sent.`
+            : `A job for ${machine.label} is already being prepared — its line is being tested ` +
+              'right now and nothing has reached the machine yet. Nothing was sent.',
       }
     }
   }
@@ -1145,7 +1575,7 @@ export async function sendStreamToMachine(args: {
     }
   }
 
-  const send: ActiveSend = { sendId, machineId: machine.id, socket: null, stopped: false, wake: null }
+  const send: ActiveSend = { sendId, machineId: machine.id, socket: null, stopped: false, wake: null, phase: 'checking' }
   activeSends.set(sendId, send)
 
   let chunksSent = 0
@@ -1178,7 +1608,56 @@ export async function sendStreamToMachine(args: {
   })
 
   try {
-    report('connecting', `Opening ${machine.host}:${machine.port}. ${args.footprintLine}`)
+    /* ── The line, before the job ── */
+    /* Runs first, writes nothing, and is the one thing standing between a sick
+       link and a half-cut sheet. See `checkLine` for the evening that put it
+       here. */
+    if (args.lineCheck !== 'skip') {
+      report('checking', `Testing the line to ${machine.host}:${machine.port}. Nothing has been sent.`)
+      /* 🔴 THE STOP HAS TO BITE HERE TOO. `stopSending` destroys `send.socket`;
+         handing the measurement's live socket over is what makes that work
+         during the check instead of ten seconds after it, which is how long an
+         operator would otherwise watch a button that looked ignored. */
+      const line = await checkLine(machine, {
+        shouldStop: () => send.stopped,
+        onSocket: (sock) => {
+          send.socket = sock
+        },
+      })
+      send.socket = null
+
+      if (send.stopped || line.stopped) {
+        report('stopped', 'Stopped while the line was being tested. Nothing was sent.')
+        return outcome({
+          ok: false,
+          refusals: [refuse('stoppedByOperator')],
+          message: 'Stopped while the line was being tested. Nothing reached the machine.',
+        })
+      }
+
+      if (line.verdict !== 'healthy') {
+        report('failed', 'The line is not good enough to send. Nothing was sent.')
+        return outcome({
+          ok: false,
+          refusals: line.refusals,
+          message: line.message,
+        })
+      }
+
+      report('connecting', `${line.message} Opening the connection. ${args.footprintLine}`)
+    } else {
+      report(
+        'connecting',
+        `Opening ${machine.host}:${machine.port} WITHOUT testing the line first. ${args.footprintLine}`,
+      )
+    }
+
+    /* 🔴 THE WIRE CLOCK STARTS HERE, not at the top of the function. Everything
+       the operator is told about how long the stream took must be about the
+       stream: with the pre-flight folded in, a 5 s stream was reported as "over
+       9s", which is a number nobody can reconcile with the machine in front of
+       them. `elapsedMs` is the whole call, as it always was. */
+    const wireStarted = Date.now()
 
     /* ── Connect ── */
     const opened = await new Promise<{ ok: true; socket: Socket } | { ok: false; refusal: SkycutEngineRefusal }>(
@@ -1225,6 +1704,8 @@ export async function sendStreamToMachine(args: {
 
     const sock = opened.socket
     send.socket = sock
+    /* From here a second send really would interleave two streams. */
+    send.phase = 'streaming'
 
     /* 🔴 The machine never speaks. We listen only so that a future machine that
        does is noticed rather than silently discarded — and no branch below reads
@@ -1266,15 +1747,35 @@ export async function sendStreamToMachine(args: {
 
       if (failure) {
         sock.destroy()
-        const partial = `${chunksSent} of ${chunkTotal} chunks (${bytesSent} of ${byteTotal} bytes) had already been sent.`
+        /* 🔴 THE PERCENTAGE IS THE POINT. On 30/12/2026 a job died here twice and
+         * the operator could not tell from the old wording how far it had got, or
+         * that the machine was now frozen holding the rest. He resent into a hung
+         * machine — the single most expensive thing he can do, because the second
+         * stream lands on top of the first. So: how far it got, what state that
+         * leaves the machine in, and the one instruction that fixes it. */
+        const pct = byteTotal > 0 ? Math.round((bytesSent / byteTotal) * 100) : 0
+        const partial =
+          `It stopped about ${pct}% of the way through - ` +
+          `${chunksSent} of ${chunkTotal} chunks, ${bytesSent} of ${byteTotal} bytes.`
         report('failed', `Sending stopped on an error. ${partial}`)
         return outcome({
           ok: false,
           refusals: [failure],
+          /* 🔴 EVERY SENTENCE HERE IS ABOUT WHAT LEFT PRESSKIT OR WHAT THE
+             OPERATOR SHOULD DO — never about what the machine is doing, which
+             nothing can know, because it answers nothing. An earlier draft said
+             the machine "will sit there waiting for a rest that is not coming"
+             and that "the material on the bed is part cut". The first is a
+             claim about machine state; the second is simply FALSE in a head-up
+             run, where the head never came down and the sheet is untouched. */
           message:
-            `Sending failed partway. ${partial} ` +
-            'The machine keeps whatever it already received and never reports back, ' +
-            'so check the machine itself before resending.',
+            `The job was cut off partway. ${partial} ` +
+            'The rest never left PressKit. Whatever already arrived is in the machine, ' +
+            'which reports nothing back, so switch it off and on again before you resend - ' +
+            'sending into it as it is now can land a second job on top of the first. ' +
+            (args.headDown
+              ? 'The head was down on this run, so check the sheet on the bed before reloading.'
+              : 'The head never came down on this run, so nothing on the bed was cut.'),
         })
       }
 
@@ -1329,7 +1830,7 @@ export async function sendStreamToMachine(args: {
       sock.end()
     })
 
-    const seconds = Math.round(((Date.now() - started) / 1000) * 10) / 10
+    const seconds = Math.round(((Date.now() - wireStarted) / 1000) * 10) / 10
     report('sent', `Sent ${bytesSent} bytes in ${chunkTotal} chunks, ${seconds}s.`)
 
     return outcome({
@@ -1486,6 +1987,29 @@ export function registerSkycutHandlers(ipcMain: IpcMain): void {
     return probeMachine(found.machine)
   })
 
+  /* The same instrument the send uses, offered on its own so the operator can
+     ask "is the line any good right now?" without arming a job. Writes nothing,
+     exactly like `skycut:probe`, and is safe with a knife fitted. */
+  ipcMain.handle('skycut:checkLine', async (_e, machineId: string): Promise<SkycutLineCheck> => {
+    const found = findMachine(machineId)
+    if (!found.ok) {
+      return {
+        attempts: 0,
+        opened: 0,
+        openMs: [],
+        heldSurvived: false,
+        heldOutcome: 'neverOpened',
+        heldMs: 0,
+        heldOpenMs: null,
+        verdict: 'dead',
+        stopped: false,
+        message: 'No such machine card.',
+        refusals: found.refusals,
+      }
+    }
+    return checkLine(found.machine)
+  })
+
   // ─ The send ─
 
   /**
@@ -1573,6 +2097,11 @@ export function registerSkycutHandlers(ipcMain: IpcMain): void {
         chunks: built.chunks,
         byteTotal: built.planned.byteLength,
         footprintLine,
+        headDown: skycutModeIsHeadDown(built.planned.mode),
+        /* Only an explicit 'skip' from the operator skips it. Anything else —
+           absent, misspelt, a stale caller that predates this field — measures
+           the line, which is the side to fail on. */
+        lineCheck: options?.lineCheck === 'skip' ? 'skip' : 'require',
         onProgress: (p) => {
           /* Same pattern as `batch:progress`: straight back to the renderer that
              asked, and only while it is still there. */

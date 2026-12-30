@@ -347,6 +347,10 @@ const api = {
     planJob: (filePath: string, machineId: string | null, options: unknown) =>
       ipcRenderer.invoke('skycut:planJob', filePath, machineId, options),
     probe: (machineId: string) => ipcRenderer.invoke('skycut:probe', machineId),
+    /* Is the line good enough to carry a whole job? Writes nothing, like
+       `probe`, but asks the harder question: several opens, timed, plus a
+       connection held to see whether it survives. */
+    checkLine: (machineId: string) => ipcRenderer.invoke('skycut:checkLine', machineId),
     send: (filePath: string, machineId: string | null, options: unknown, planToken: string) =>
       ipcRenderer.invoke('skycut:send', filePath, machineId, options, planToken),
     stopSending: (sendId: string) => ipcRenderer.invoke('skycut:stopSending', sendId),
