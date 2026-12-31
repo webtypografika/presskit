@@ -228,6 +228,22 @@ export interface CutJobMachineJson {
      fallback and not the main road. */
   host?: string
   port?: number
+  /* Which road the job takes: 'cable' for a Skycut driven down USB, anything else (and absent,
+     which is every file written before this existed) means the network.
+
+     🔴 THIS IS THE SAME CLASS OF FACT AS THE ADDRESS, AND NOT THE SAME CLASS AS THE AXES. The
+     file may name WHERE the job goes — that is the operator's own card, it changes, and a
+     snapshot of it is what a job file is. The file may NOT name how the machine turns: that lives
+     in the model's row, because a stale word in a file once outlived the fix it contradicted and
+     cut the job wrong twice. Road and address travel; behaviour does not. */
+  transport?: string
+  /* The machine's serial as Windows reports it (SKYCUT_B9FA and the like), on a cable job.
+
+     🔴 WHY A SERIAL AND NOT A DEVICE PATH. The path that actually reaches the machine carries the
+     socket it is plugged into and changes when it moves — a path in a file is a path that will
+     one day open nothing, or open the OTHER machine. The serial is the machine; PressKit looks
+     the device up live, every send. */
+  cableSerial?: string
   /* The four limits the owner measured with a tape, in millimetres. 0 means he
      left that box empty: do not check that one. Material LENGTH is absent on
      purpose — a roll can be fifty metres. */

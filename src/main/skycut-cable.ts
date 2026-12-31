@@ -15,24 +15,16 @@
  */
 import { Worker } from 'node:worker_threads'
 import { join } from 'node:path'
-import type { SkycutEngineRefusal } from './skycut-engine'
+import type { SkycutEngineRefusal, SkycutTransportRefusalCode } from './skycut-engine'
 
-export type SkycutCableRefusalCode =
-  /** Nothing of this family is on a cable at all. */
-  | 'cableNoDevice'
-  /** The card names a serial; that serial is not plugged in right now. */
-  | 'cableSerialNotFound'
-  /** Windows refused to open it. The detail carries its own error number. */
-  | 'cableOpenFailed'
-  | 'cableAlreadyOpen'
-  | 'cableNotOpen'
-  | 'cableWriteFailed'
-  | 'cableWriteShort'
-  /** The write did not come back. The machine is probably holding what it already swallowed. */
-  | 'cableWriteTimeout'
-  /** This build cannot drive a cable — not Windows, or the library is missing. */
-  | 'cableNotSupported'
-  | 'cableWorkerFault'
+/* 🔴 ONE LIST OF REFUSALS, NOT TWO. These codes live in the engine's union beside the socket's,
+   because the renderer renders ONE list and a code it has never heard of renders as a blank
+   failure — the one outcome that teaches an operator nothing. The first draft of this file kept a
+   private copy and CAST it across, which type-checks as a lie. It survived for an hour only
+   because `tsc --noEmit` without `-p tsconfig.node.json` checks nothing in this repo: the root
+   tsconfig is `"files": []` with project references. Check with the project, or do not claim to
+   have checked. */
+export type SkycutCableRefusalCode = Extract<SkycutTransportRefusalCode, `cable${string}`>
 
 export interface SkycutWire {
   /** What to call this path in a message to a person. */
@@ -42,7 +34,7 @@ export interface SkycutWire {
 }
 
 const refuse = (code: SkycutCableRefusalCode, detail?: string): SkycutEngineRefusal =>
-  (detail === undefined ? { code } as SkycutEngineRefusal : { code, detail } as SkycutEngineRefusal)
+  (detail === undefined ? { code } : { code, detail })
 
 /** 🔴 ASKED, NOT ASSUMED. The answer decides whether PressCal may even offer the cable, and it is
  *  reported through `/health` so PressCal never sends a cable job to a build that cannot run it. */

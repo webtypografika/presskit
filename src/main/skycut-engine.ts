@@ -85,6 +85,9 @@
    can be bundled for the loopback test with `./settings` stubbed. */
 import type { IpcMain, IpcMainInvokeEvent } from 'electron'
 import { createConnection, type Socket } from 'net'
+/* 🔴 NOT A CIRCLE AT RUNTIME. `skycut-cable` takes only TYPES from this file (`import type`,
+   which is erased), so nothing here waits on a half-built module when the app starts. */
+import { openCable, type SkycutWire } from './skycut-cable'
 import { readFile, readdir, stat } from 'fs/promises'
 import { join } from 'path'
 import { createHash } from 'crypto'
@@ -148,6 +151,20 @@ export interface SkycutMachineRecord extends SkycutMachine {
      NOT a wait for a reply — there is never a reply. It is the guard against a
      socket that has stopped draining because the machine stopped reading. */
   writeTimeoutMs: number
+  /* 🔴 WHICH ROAD THE JOB TAKES, AND WHY IT IS A FIELD AND NOT A GUESS.
+     Not every Skycut has a network card — the ones that do not are driven down a USB cable, and
+     that is the ordinary case for a buyer who did not pay for the module. 'network' is the
+     default for every card that predates this field, which is every card already on disk: a
+     machine that has been sending over Wi-Fi for weeks must not change roads because PressKit
+     updated. */
+  transport: 'network' | 'cable'
+  /* The machine's own serial, as Windows reports it (SKYCUT_B9FA and the like). Empty on a
+     network card.
+     🔴 THE SERIAL IS THE MACHINE; THE DEVICE PATH IS NOT. The path that actually reaches it
+     carries the socket it is plugged into and changes when it moves. A path written on a card is
+     a path that will one day open nothing — or, worse, the OTHER machine. So the card holds the
+     serial and the device is found again, live, every time something is sent. */
+  cableSerial: string
 }
 
 /* Transport defaults, in one place, applied to every preset by `map`. */
@@ -167,6 +184,11 @@ const TRANSPORT_DEFAULTS = {
    * the line passed the check and then takes its time on the real connection. */
   connectTimeoutMs: 20000,
   writeTimeoutMs: 10000,
+  /* The network, because that is what every machine in the preset table was measured on and
+     because a cable card cannot be filled in from a table at all — it needs a serial that only
+     the machine in front of the operator can supply. */
+  transport: 'network',
+  cableSerial: '',
 } as const
 
 /* 🔴 PRESETS ARE DATA, NOT BRANCHES. This is a table of starting values a user
@@ -223,6 +245,28 @@ export type SkycutTransportRefusalCode =
      before a single byte is sent, and the only refusal here that is about the
      QUALITY of the path rather than its existence. See `checkLine`. */
   | 'lineUnreliable'
+  /* ── The cable ── */
+  /* 🔴 THEIR OWN WORDS, DELIBERATELY. A cable fault must never arrive wearing `connectFailed` or
+     `hostInvalid`: "could not reach 192.168.1.251" on a machine wired to the bench sends the
+     operator to the router to hunt a fault that is in a socket underneath it. */
+  /** Nothing of this family is on a cable at all. */
+  | 'cableNoDevice'
+  /** The card names a serial; that serial is not plugged in right now. The detail says what is. */
+  | 'cableSerialNotFound'
+  /** Windows refused to open it. The detail carries its own error number. */
+  | 'cableOpenFailed'
+  | 'cableAlreadyOpen'
+  | 'cableNotOpen'
+  | 'cableWriteFailed'
+  /** Part of a chunk went. NOT retried: the protocol's chunks are not resumable, and resending
+      part of one lands a second stream on top of the first. */
+  | 'cableWriteShort'
+  /** The write never came back. The machine is probably still holding what it swallowed. */
+  | 'cableWriteTimeout'
+  /** This build cannot drive a cable — not Windows, or the library is missing. */
+  | 'cableNotSupported'
+  | 'cableWorkerFault'
+
   /* ── The send itself ── */
   /* One stream per machine at a time. Two interleaved streams down one socket
      are not two jobs, they are garbage coordinates. */
@@ -400,6 +444,14 @@ export function coerceRecord(raw: unknown): { ok: true; record: SkycutMachineRec
       port: port!,
       connectTimeoutMs: isNum(raw.connectTimeoutMs) ? raw.connectTimeoutMs : TRANSPORT_DEFAULTS.connectTimeoutMs,
       writeTimeoutMs: isNum(raw.writeTimeoutMs) ? raw.writeTimeoutMs : TRANSPORT_DEFAULTS.writeTimeoutMs,
+      /* 🔴 MISSING IS NOT WRONG, BUT A WRONG WORD IS. Every card written before this field
+         existed has no `transport` at all, and those cards are network cards — defaulting them
+         is the only behaviour that does not break a working machine on update. A card that DOES
+         carry the field and carries something else ('usb', 'banana') is a card somebody or some
+         other version wrote by hand, and following the lesson one screen up, it is refused by
+         name rather than cast into the union and believed. */
+      transport: raw.transport === 'cable' ? 'cable' : 'network',
+      cableSerial: isStr(raw.cableSerial) ? raw.cableSerial : '',
     },
   }
 }
@@ -559,6 +611,7 @@ function machineFromFile(block: CutJobMachineJson | undefined): MachineFromFile 
      transport a route that skips the validation a typed card goes through.
      The id is synthetic and names where it came from, so a refusal about "that
      machine card" points at the file rather than at a card he never made. */
+  const cableJob = block.transport === 'cable'
   const candidate = {
     ...preset,
     /* ⚠️ AND NOTHING ABOUT THE AXES COMES FROM THE FILE. It did for one day — 09/10/2026 — on the
@@ -568,10 +621,19 @@ function machineFromFile(block: CutJobMachineJson | undefined): MachineFromFile 
        2.3.46 had just shipped. «Δεν γύρισε 180, πάλι το ίδιο.» The file names the MODEL; the
        model's row names the turn, and `coerceRecord` enforces that for every record, from a file
        or from the store. One source of truth, by construction rather than by agreement. */
-    id: `file:${model}@${(block.host ?? '').trim()}:${block.port ?? preset.port}`,
+    /* The id has to separate two cable machines as surely as it separates two addresses —
+       `file:d24@:8080` for both would be one card as far as every refusal below is concerned. */
+    id: cableJob
+      ? `file:${model}@cable:${(block.cableSerial ?? '').trim()}`
+      : `file:${model}@${(block.host ?? '').trim()}:${block.port ?? preset.port}`,
     label: (block.label ?? '').trim() || preset.label,
     host: (block.host ?? '').trim(),
     port: block.port ?? preset.port,
+    /* 🔴 ONE WORD EARNS THE CABLE, EVERYTHING ELSE IS THE NETWORK — including a file that has
+       never heard of this field, which is every file written before today. A job that has been
+       going over Wi-Fi must not change roads because PressKit updated. */
+    transport: cableJob ? ('cable' as const) : ('network' as const),
+    cableSerial: (block.cableSerial ?? '').trim(),
     maxMaterialMm,
   }
   const r = coerceRecord(candidate)
@@ -584,6 +646,19 @@ function machineFromFile(block: CutJobMachineJson | undefined): MachineFromFile 
    costs a connection, and it is the operator's own separate action. */
 function validateAddress(m: SkycutMachineRecord): SkycutEngineRefusal[] {
   const out: SkycutEngineRefusal[] = []
+  /* 🔴 A CABLE CARD HAS NO ADDRESS, AND DEMANDING ONE WOULD BE A LIE. Everything below is about
+     a host and a port; on a cable both are meaningless and an empty host is CORRECT. What a
+     cable card must have instead is the serial of the machine it belongs to — without it there
+     is nothing to look for, and "the one that is plugged in" is exactly the guess that cuts the
+     wrong material the first day two are. The timeouts still apply: they guard the write, and
+     the write blocks on a cable too. */
+  if (m.transport === 'cable') {
+    if (m.cableSerial.trim() === '') out.push(refuse('cableSerialNotFound', `${m.label}: the card names no machine`))
+    if (!Number.isInteger(m.writeTimeoutMs) || m.writeTimeoutMs < 100) {
+      out.push(refuse('timeoutInvalid', `writeTimeoutMs=${m.writeTimeoutMs}`))
+    }
+    return out
+  }
   const host = m.host.trim()
   if (host === '') {
     out.push(refuse('hostMissing', m.label))
@@ -1412,6 +1487,12 @@ interface ActiveSend {
   sendId: string
   machineId: string
   socket: Socket | null
+  /* 🔴 THE STOP MUST REACH WHICHEVER ROAD IS OPEN. `socket` is the network one and is also what
+     the line check hands over mid-measurement; `wire` is whatever the job is actually streaming
+     down. On a cable there is no socket to destroy, and a Stop button that works on Wi-Fi and
+     does nothing on the cable is worse than no button: the operator presses it and believes the
+     machine has been told. */
+  wire: { destroy(): void } | null
   stopped: boolean
   /* 🔴 WHICH IT IS CHANGES WHAT IS TRUE. During 'checking' the machine is
      receiving nothing, no job socket is even open, and the guard below must not
@@ -1453,6 +1534,7 @@ export function stopSending(sendId: string): { ok: boolean; refusals: SkycutEngi
   send.stopped = true
   send.wake?.()
   send.socket?.destroy()
+  send.wire?.destroy()
   return { ok: true, refusals: [] }
 }
 
@@ -1478,6 +1560,19 @@ function pause(send: ActiveSend, ms: number): Promise<void> {
  * this protocol. The machine itself says nothing, and silence here is NEVER
  * treated as failure — only a write that cannot be flushed at all, or a socket
  * error, fails. */
+/* 🔴 THE ONE SEAM. The send loop below writes to a `SkycutWire` and knows nothing about which
+   road it is — socket or cable. That is deliberate and it is the whole design: a second send loop
+   for the cable would be a second place for the percentage, the stop, the pacing and the
+   partial-send wording to drift, and those are exactly the parts that cost a run when they are
+   wrong. A new transport implements two methods; nothing below this line changes. */
+function wireFromSocket(socket: Socket, where: string): SkycutWire {
+  return {
+    label: where,
+    write: (bytes, timeoutMs) => writeChunk(socket, bytes, timeoutMs),
+    destroy: () => socket.destroy(),
+  }
+}
+
 function writeChunk(socket: Socket, bytes: Uint8Array, timeoutMs: number): Promise<SkycutEngineRefusal | null> {
   return new Promise((resolve) => {
     let settled = false
@@ -1575,7 +1670,7 @@ export async function sendStreamToMachine(args: {
     }
   }
 
-  const send: ActiveSend = { sendId, machineId: machine.id, socket: null, stopped: false, wake: null, phase: 'checking' }
+  const send: ActiveSend = { sendId, machineId: machine.id, socket: null, wire: null, stopped: false, wake: null, phase: 'checking' }
   activeSends.set(sendId, send)
 
   let chunksSent = 0
@@ -1612,7 +1707,13 @@ export async function sendStreamToMachine(args: {
     /* Runs first, writes nothing, and is the one thing standing between a sick
        link and a half-cut sheet. See `checkLine` for the evening that put it
        here. */
-    if (args.lineCheck !== 'skip') {
+    /* 🔴 THE LINE CHECK IS A MEASUREMENT OF A NETWORK, AND ONLY OF A NETWORK. It opens TCP
+       connections and times them; on a cable there is no line to be sick, no router to have
+       drifted, and nothing it measures exists. Running it there would refuse a perfectly good
+       machine for a fault it cannot have. The cable's own pre-flight is the open itself, below:
+       either the named serial is there and the device opens, or it is refused by name before a
+       byte is composed. */
+    if (machine.transport === 'network' && args.lineCheck !== 'skip') {
       report('checking', `Testing the line to ${machine.host}:${machine.port}. Nothing has been sent.`)
       /* 🔴 THE STOP HAS TO BITE HERE TOO. `stopSending` destroys `send.socket`;
          handing the measurement's live socket over is what makes that work
@@ -1645,6 +1746,8 @@ export async function sendStreamToMachine(args: {
       }
 
       report('connecting', `${line.message} Opening the connection. ${args.footprintLine}`)
+    } else if (machine.transport === 'cable') {
+      report('connecting', `Opening the cable to ${machine.cableSerial}. ${args.footprintLine}`)
     } else {
       report(
         'connecting',
@@ -1659,71 +1762,99 @@ export async function sendStreamToMachine(args: {
        them. `elapsedMs` is the whole call, as it always was. */
     const wireStarted = Date.now()
 
-    /* ── Connect ── */
-    const opened = await new Promise<{ ok: true; socket: Socket } | { ok: false; refusal: SkycutEngineRefusal }>(
-      (resolve) => {
-        const s = createConnection({ host: machine.host.trim(), port: machine.port })
-        let settled = false
-        const timer = setTimeout(() => {
-          if (settled) return
-          settled = true
-          s.removeAllListeners()
-          s.destroy()
-          resolve({
-            ok: false,
-            refusal: refuse('connectTimeout', `${machine.host}:${machine.port} after ${machine.connectTimeoutMs} ms`),
-          })
-        }, machine.connectTimeoutMs)
-        s.on('connect', () => {
-          if (settled) return
-          settled = true
-          clearTimeout(timer)
-          /* The connect-time listeners go, so the write loop's own `error`
-             handler is the only one left. */
-          s.removeAllListeners('error')
-          resolve({ ok: true, socket: s })
-        })
-        s.on('error', (e) => {
-          if (settled) return
-          settled = true
-          clearTimeout(timer)
-          s.destroy()
-          resolve({ ok: false, refusal: refuse('connectFailed', e.message) })
-        })
-      },
-    )
+    /* ── Open the road ── */
+    /* 🔴 NAMED ONCE, USED EVERYWHERE BELOW. Every sentence an operator reads about this send says
+       WHERE it was going, and on a cable "192.168.1.251" would be a fabrication. */
+    const where = machine.transport === 'cable' ? `the cable to ${machine.cableSerial}` : `${machine.host}:${machine.port}`
 
-    if (!opened.ok) {
-      report('failed', `Could not reach ${machine.host}:${machine.port}. Nothing was sent.`)
-      return outcome({
-        ok: false,
-        refusals: [opened.refusal],
-        message: `Could not reach ${machine.host}:${machine.port}: ${opened.refusal.detail ?? opened.refusal.code}. Nothing was sent.`,
+    let wire: SkycutWire
+    /* Null on a cable, and every socket-only courtesy below is guarded on it rather than faked. */
+    let sock: Socket | null = null
+    /* Socket-only, and that is why it is declared out here: the closing message reads it whichever
+       road was taken, and on a cable it stays null rather than being invented. */
+    let socketError: string | null = null
+
+    if (machine.transport === 'cable') {
+      const cable = await openCable({ serial: machine.cableSerial.trim(), openTimeoutMs: machine.connectTimeoutMs })
+      if (!cable.ok) {
+        report('failed', `Could not open ${where}. Nothing was sent.`)
+        return outcome({
+          ok: false,
+          refusals: [cable.refusal],
+          message: `Could not open ${where}: ${cable.refusal.detail ?? cable.refusal.code}. Nothing was sent.`,
+        })
+      }
+      wire = cable.wire
+    } else {
+      const opened = await new Promise<{ ok: true; socket: Socket } | { ok: false; refusal: SkycutEngineRefusal }>(
+        (resolve) => {
+          const s = createConnection({ host: machine.host.trim(), port: machine.port })
+          let settled = false
+          const timer = setTimeout(() => {
+            if (settled) return
+            settled = true
+            s.removeAllListeners()
+            s.destroy()
+            resolve({
+              ok: false,
+              refusal: refuse('connectTimeout', `${machine.host}:${machine.port} after ${machine.connectTimeoutMs} ms`),
+            })
+          }, machine.connectTimeoutMs)
+          s.on('connect', () => {
+            if (settled) return
+            settled = true
+            clearTimeout(timer)
+            /* The connect-time listeners go, so the write loop's own `error`
+               handler is the only one left. */
+            s.removeAllListeners('error')
+            resolve({ ok: true, socket: s })
+          })
+          s.on('error', (e) => {
+            if (settled) return
+            settled = true
+            clearTimeout(timer)
+            s.destroy()
+            resolve({ ok: false, refusal: refuse('connectFailed', e.message) })
+          })
+        },
+      )
+
+      if (!opened.ok) {
+        report('failed', `Could not reach ${where}. Nothing was sent.`)
+        return outcome({
+          ok: false,
+          refusals: [opened.refusal],
+          message: `Could not reach ${where}: ${opened.refusal.detail ?? opened.refusal.code}. Nothing was sent.`,
+        })
+      }
+
+      sock = opened.socket
+      send.socket = sock
+
+      /* 🔴 The machine never speaks. We listen only so that a future machine that
+         does is noticed rather than silently discarded — and no branch below reads
+         this count to decide anything. Nagle off: the chunks ARE the pacing, and
+         the kernel must not re-group them. */
+      sock.on('data', (buf) => {
+        unexpectedBytesIn += buf.length
       })
+      sock.setNoDelay(true)
+      /* An error after the handshake must not become an unhandled event; the write
+         loop finds out from its own write callback. */
+      sock.on('error', (e) => {
+        socketError = e.message
+      })
+      wire = wireFromSocket(sock, where)
     }
 
-    const sock = opened.socket
-    send.socket = sock
+    /* 🔴 THE STOP MUST REACH WHATEVER IS OPEN, and it is handed over the moment it exists rather
+       than at the first chunk: a job is stoppable from the instant there is something to stop. */
+    send.wire = wire
     /* From here a second send really would interleave two streams. */
     send.phase = 'streaming'
 
-    /* 🔴 The machine never speaks. We listen only so that a future machine that
-       does is noticed rather than silently discarded — and no branch below reads
-       this count to decide anything. Nagle off: the chunks ARE the pacing, and
-       the kernel must not re-group them. */
-    sock.on('data', (buf) => {
-      unexpectedBytesIn += buf.length
-    })
-    sock.setNoDelay(true)
-    /* An error after the handshake must not become an unhandled event; the write
-       loop finds out from its own write callback. */
-    let socketError: string | null = null
-    sock.on('error', (e) => {
-      socketError = e.message
-    })
-
     if (send.stopped) {
-      sock.destroy()
+      wire.destroy()
       report('stopped', 'Stopped before any bytes were sent.')
       return outcome({
         ok: false,
@@ -1738,7 +1869,7 @@ export async function sendStreamToMachine(args: {
 
       const chunk = chunks[i]
       const bytes = asciiBytes(chunk.text)
-      const failure = await writeChunk(sock, bytes, machine.writeTimeoutMs)
+      const failure = await wire.write(bytes, machine.writeTimeoutMs)
 
       /* "Stop sending" destroys the socket, which makes the write in flight fail
          — so a stop that lands mid-chunk must be reported as a stop and not as a
@@ -1746,7 +1877,7 @@ export async function sendStreamToMachine(args: {
       if (failure && send.stopped) break
 
       if (failure) {
-        sock.destroy()
+        wire.destroy()
         /* 🔴 THE PERCENTAGE IS THE POINT. On 30/12/2026 a job died here twice and
          * the operator could not tell from the old wording how far it had got, or
          * that the machine was now frozen holding the rest. He resent into a hung
@@ -1795,7 +1926,7 @@ export async function sendStreamToMachine(args: {
     }
 
     if (send.stopped) {
-      sock.destroy()
+      wire.destroy()
       /* "At least", deliberately. A stop that lands mid-chunk destroys the
          socket with a write in flight, and a partial chunk that reached the
          machine is not counted here — so this number is a floor, never a
@@ -1813,6 +1944,12 @@ export async function sendStreamToMachine(args: {
 
     /* ── Graceful close ── */
     report('closing', 'All chunks sent. Closing the connection.')
+    /* 🔴 THE HALF-CLOSE HANDSHAKE IS A TCP COURTESY AND HAS NO MEANING ON A CABLE. There the
+       close is the Windows handle closing, which is what `destroy` does, and waiting two seconds
+       for a 'close' event that can never arrive would add two seconds to every single job. */
+    if (!sock) {
+      wire.destroy()
+    } else
     await new Promise<void>((resolve) => {
       let settled = false
       const finish = (): void => {
