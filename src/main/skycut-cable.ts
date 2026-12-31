@@ -155,7 +155,17 @@ class CableSession {
         resolve({ id, ok: false, code: onTimeout, detail: `no answer after ${timeoutMs} ms` } as T)
       }, timeoutMs)
       this.pending.set(id, { resolve: resolve as (r: unknown) => void, timer })
-      try { w.postMessage(msg) } catch (e) {
+      /* 🔴 THE ID TRAVELS WITH THE QUESTION. It used not to, and that one missing word meant the
+         cable road NEVER WORKED, in any build: `id` was generated, registered in `pending` and
+         then left behind, so the worker echoed `req.id` — undefined — every reply missed its
+         entry in `pending` and was dropped on the floor, and every single call died of its own
+         timeout. The operator read "PressKit could not read the Windows device list" about a
+         machine sitting right there on a good cable.
+         ⚠️ AND WHY NOTHING CAUGHT IT: every probe written while building this feature posted
+         `{ id: 1, cmd: 'list' }` by hand, so the worker always had an id to echo. They tested the
+         THREAD and never the thing that talks to it. Drive `cableSerials()` or the `?cableDevices`
+         route when checking this road — never the worker directly. */
+      try { w.postMessage({ ...msg, id }) } catch (e) {
         clearTimeout(timer)
         this.pending.delete(id)
         resolve({ id, ok: false, code: 'cableWorkerFault', detail: (e as Error).message } as T)

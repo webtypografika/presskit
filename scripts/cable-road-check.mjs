@@ -146,6 +146,20 @@ if (/CABLE_WRITE_TIMEOUT_MS/.test(engine)) {
     + 'the half-cut sheet the timeout exists to prevent.')
 }
 
+/* ── 5c. the question must carry its own number ──────────────────────────────────────────────
+   🔴 THE DEFECT THAT MADE THE WHOLE ROAD DEAD, and that three rounds of review and five live
+   probes all missed. `ask()` numbered every question, registered the number, and then posted the
+   message WITHOUT it. The worker echoes the id it was given; undefined never matches an entry in
+   `pending`; every reply was discarded and every call timed out. It survived because each probe
+   hand-wrote `{ id: 1, cmd: ... }` and so tested the worker, not the session. */
+if (/postMessage\(\{ \.\.\.msg, id \}\)/.test(cable)) {
+  pass('the question carries its own number, so the answer can be matched to it')
+} else {
+  fail('`ask()` posts the message without the id it registered. The worker echoes what it was '
+    + 'given, so every reply misses its entry in `pending` and every call dies of its own '
+    + 'timeout - the cable road answers nothing, on every road and every command.')
+}
+
 /* ── 6. the stop must not tear a cable down mid-write ────────────────────────────────────────
    🔴 THE SECOND REVIEW'S WORST FINDING, AND IT INVERTED THE FIRST FIX. `stopSending` used to call
    `wire.destroy()` unconditionally. On a cable that asks the worker to close, with a 3 s budget,
