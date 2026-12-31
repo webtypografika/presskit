@@ -32,6 +32,17 @@ export interface SkycutWire {
   write(bytes: Uint8Array, timeoutMs: number): Promise<SkycutEngineRefusal | null>
   destroy(): void
   /**
+   * 🔴 TRUE WHILE THIS ROAD CANNOT BE TORN DOWN WITHOUT MAKING THINGS WORSE.
+   *
+   * A socket is always safe to destroy: the write in flight fails at once and the handle goes.
+   * A cable is NOT. A `close` asked while the thread is parked inside `WriteFile` cannot even be
+   * READ until that call returns, so the close's own timeout fires and kills a thread that is
+   * holding the device — which is how the first version of Stop CREATED the leak it was written
+   * to prevent. On this road the caller must leave the wire alone and let the send loop close it
+   * at the next chunk boundary, where the thread is idle and a close takes milliseconds.
+   */
+  tearDownIsUnsafe(): boolean
+  /**
    * 🔴 TRUE WHEN THIS ROAD MAY HAVE LEFT THE DEVICE HELD OPEN, so the message an operator reads
    * can say the one thing that fixes it. Only a cable can answer yes: a socket that is destroyed
    * is gone, while a thread parked inside a blocking Windows call owns a handle that nothing in
@@ -77,6 +88,9 @@ class CableSession {
 
   deviceMayBeHeld(): boolean { return this.held }
 
+  /** True while a question is outstanding — i.e. the thread is inside a Windows call right now. */
+  isBusy(): boolean { return this.pending.size > 0 }
+
   private spawn(): Worker | null {
     if (this.worker) return this.worker
     /* Dead, or already used and gone. Either way there is no honest thread to hand back. */
@@ -96,6 +110,10 @@ class CableSession {
        send from hanging on a promise nobody will ever settle. */
     const drain = (why: string): void => {
       this.dead = true
+      /* A thread that died WHILE a question was outstanding died inside a Windows call, and that
+         call owns the handle. Recording it here too, not only on the timeout path, is what lets
+         the operator's message name the remedy after a worker fault as well. */
+      if (this.pending.size > 0) this.held = true
       for (const [id, p] of this.pending) {
         clearTimeout(p.timer)
         p.resolve({ id, ok: false, code: 'cableWorkerFault', detail: why })
@@ -104,7 +122,13 @@ class CableSession {
       this.worker = null
     }
     w.on('error', (e) => drain(e.message))
-    w.on('exit', (code) => { if (!this.dead) drain(`the cable thread ended (${code})`) })
+    /* 🔴 DRAIN ON EVERY EXIT, DEAD OR NOT. The guard used to be `if (!this.dead)`, which read as
+       prudence and acted as the opposite: `dead` is set by the very timeout that KILLS the
+       thread, so on exactly the path where a question is still outstanding the drain was
+       suppressed and that question could only ever be answered by its own timer — up to a minute
+       of total silence after the operator pressed Stop. Draining twice is harmless: the map is
+       emptied and every resolve is a no-op the second time. */
+    w.on('exit', (code) => drain(`the cable thread ended (${code})`))
     this.worker = w
     return w
   }
@@ -166,18 +190,26 @@ export async function cableSerials(timeoutMs = 8000): Promise<{ ok: true; serial
  * both are.
  */
 export async function openCable(args: { serial: string; openTimeoutMs?: number }):
-Promise<{ ok: true; wire: SkycutWire; device: string } | { ok: false; refusal: SkycutEngineRefusal }> {
+Promise<{ ok: true; wire: SkycutWire; device: string }
+  | { ok: false; refusal: SkycutEngineRefusal; deviceMayBeHeld: boolean }> {
   const support = cableSupported()
-  if (!support.ok) return { ok: false, refusal: refuse('cableNotSupported', support.why) }
+  if (!support.ok) return { ok: false, refusal: refuse('cableNotSupported', support.why), deviceMayBeHeld: false }
   const serial = args.serial.trim()
-  if (!serial) return { ok: false, refusal: refuse('cableSerialNotFound', 'no serial on the card') }
+  if (!serial) return { ok: false, refusal: refuse('cableSerialNotFound', 'no serial on the card'), deviceMayBeHeld: false }
 
   const session = new CableSession()
   const opened = await session.ask<{ ok: boolean; device?: string; code?: SkycutCableRefusalCode; detail?: string }>(
     { cmd: 'open', serial }, args.openTimeoutMs ?? 8000, 'cableOpenFailed')
   if (!opened.ok) {
+    /* 🔴 THE OPEN CAN FAIL WITH THE DEVICE ALREADY IN OUR HAND, and the first version of this
+       code threw away the only object that knew. `CreateFileW` may well have SUCCEEDED inside
+       the worker a moment after the parent's timer gave up — the budget covers enumerating every
+       device interface on the machine as well as the open, and both of those block. The session
+       is then discarded, no wire is ever built, and `deviceMayBeHeld()` has nothing to be called
+       on: the flag was set and unreachable by construction. So the answer carries it out. */
+    const mayBeHeld = session.deviceMayBeHeld()
     session.stop()
-    return { ok: false, refusal: refuse(opened.code ?? 'cableOpenFailed', opened.detail) }
+    return { ok: false, refusal: refuse(opened.code ?? 'cableOpenFailed', opened.detail), deviceMayBeHeld: mayBeHeld }
   }
 
   const wire: SkycutWire = {
@@ -188,6 +220,7 @@ Promise<{ ok: true; wire: SkycutWire; device: string } | { ok: false; refusal: S
       return r.ok ? null : refuse(r.code ?? 'cableWriteFailed', r.detail)
     },
     deviceMayBeHeld: () => session.deviceMayBeHeld(),
+    tearDownIsUnsafe: () => session.isBusy(),
     destroy() {
       /* 🔴 ONLY A LIVE THREAD CAN CLOSE THE HANDLE IT OPENED. If the session already died —
          a write that never came back, a thread that faulted — there is nobody to ask, and the

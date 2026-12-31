@@ -245,7 +245,7 @@ interface SkycutApi {
   planJob: (filePath: string, machineId: string | null, options: { mode: EmitMode; bladeConfirmed?: boolean }) => Promise<PlanResult>
   probe: (machineId: string) => Promise<ProbeResult>
   send: (filePath: string, machineId: string | null, options: { mode: EmitMode; bladeConfirmed?: boolean }, planToken: string) => Promise<SendResult>
-  stopSending: (sendId: string) => Promise<{ ok: boolean; refusals: Refusal[] }>
+  stopSending: (sendId: string) => Promise<{ ok: boolean; refusals: Refusal[]; inFlight?: boolean }>
   activeSends: () => Promise<{ sendId: string; machineId: string; stopped: boolean }[]>
   onProgress: (cb: (p: Progress) => void) => () => void
 }
@@ -345,7 +345,7 @@ const REFUSAL_TEXT: Record<string, string> = {
   stoppedByOperator: 'You stopped the send. The rest never left PressKit.',
 
   /* ── The cable ──────────────────────────────────────────────────────────────────────────────
-     🔴 ALL TEN, AND THE GAP THAT MADE THEM NECESSARY. When the cable road was first built, not
+     🔴 EVERY ONE OF THEM, AND THE GAP THAT MADE THEM NECESSARY. When the cable road was first built, not
      one of these codes had a line here, so every single cable fault reached the operator as
      "Unrecognised reason from the cutter engine: cableNoDevice" — a developer's identifier, in
      front of a man holding a sheet of vinyl. The engine deliberately refuses BY NAME instead of
@@ -357,9 +357,17 @@ const REFUSAL_TEXT: Record<string, string> = {
   cableOpenFailed: 'Windows would not let PressKit open the cutter. If this says error 32, something else is holding it: SignMaster, another copy of PressKit, or a send that died without letting go. Close them and try again.',
   cableAlreadyOpen: 'This cutter is already open for another job in this same copy of PressKit. Two streams into one machine are not two jobs - they are garbage coordinates.',
   cableNotOpen: 'The cable was not open when PressKit tried to send down it. Nothing was sent.',
-  cableWriteFailed: 'The cable failed partway. The machine keeps whatever it already received.',
+  /* 🔴 NOT A WORD ABOUT WHAT IS ON THE BED OR IN THE MACHINE. These two used to end "The machine
+     keeps whatever it already received" and "Whatever already reached it is cut" - claims about a
+     machine that answers nothing, and the second plainly FALSE in a head-up run, where the head
+     never came down and the sheet is untouched. The engine's own message, shown under this
+     headline, is branched on headDown precisely because that mistake was already paid for once;
+     both strings land in the same panel, so the two contradicted each other in one breath - and
+     the operator who believes the wrong one bins a clean sheet of cast vinyl. */
+  cableWriteFailed: 'The cable failed partway. The rest never left PressKit.',
   cableWriteShort: 'Windows accepted fewer bytes than PressKit handed it, which on this road means the stream is no longer whole. It is NOT retried - a repeated chunk is a second set of coordinates, not a correction.',
-  cableWriteTimeout: 'The machine stopped taking bytes and never started again. Whatever already reached it is cut; the rest never left PressKit.',
+  cableWriteTimeout: 'The machine stopped taking bytes and never started again. The rest never left PressKit.',
+  cableHasNoAddress: 'This machine is connected by cable, not by network, so there is no address to test. Nothing was sent - and nothing is wrong with the machine or with this build.',
   cableNotSupported: 'This build cannot send down a cable - it needs Windows and the cable library that ships with it. Use the network road, or update PressKit.',
   cableListUnreadable: 'Windows listed its devices in words this build of PressKit cannot read, which happens on a Windows that is not in English. This says NOTHING about your cable - it says PressKit could not look. Use the network road for now and tell support which language your Windows is in.',
   cableWorkerFault: 'The part of PressKit that talks to the cable stopped answering. If a job was running, the cutter may still be held open: close PressKit and open it again before trying.',
@@ -972,9 +980,23 @@ export function CuttingPlotter(): React.ReactNode {
     if (!lineRefused) setArmed(null)
   }, [armed, activeMachine, selected, mode, spec, head])
 
+  /* 🔴 WHAT THE STOP COULD ACTUALLY DO, SAID HERE AND NOT ONLY IN THE ENGINE. On the network a
+     stop lands instantly: the socket is destroyed and the chunk in flight dies with it. On a
+     cable a chunk already handed to Windows cannot be recalled by anything in this process, so
+     the stop is registered and obeyed at the NEXT chunk boundary - which on a slow dense job can
+     be most of a minute away. The engine reports that through the progress sink, but a send
+     started from PressCal has no sink at all, so this is the only channel that reaches a person
+     on that road. A returned field nobody reads is not an honest button. */
+  const [stopNote, setStopNote] = useState<string | null>(null)
   const stop = useCallback(async () => {
     if (!sendIdRef.current) return
-    await api().stopSending(sendIdRef.current)
+    setStopNote(null)
+    const r = await api().stopSending(sendIdRef.current)
+    if (r.inFlight) {
+      setStopNote('Stop registered. The chunk already handed to the machine cannot be recalled, '
+        + 'so it finishes first - no further chunks will be sent. If it must halt NOW, stop it at '
+        + 'the machine.')
+    }
   }, [])
 
   const checkReachable = useCallback(async () => {
@@ -1842,9 +1864,13 @@ export function CuttingPlotter(): React.ReactNode {
           )}
           {/* 🔴 "Stop sending", NOT "cancel". PressKit has no cancellation
               anywhere and does not need one here - «την ακύρωση την έκανα πάντα
-              από το μηχάνημα». This closes the socket so the rest of the
-              stream never leaves; the machine keeps what it already has and is
-              stopped at the machine. */}
+              από το μηχάνημα». On the network this closes the socket so the rest
+              of the stream never leaves. On a CABLE nothing is closed from here:
+              a chunk already inside Windows cannot be recalled, and tearing the
+              thread down mid-write is what leaves the cutter held open. There
+              the stop is a flag obeyed at the next chunk boundary, and the note
+              below says so when that is what happened. Either way the machine
+              keeps what it already has and is stopped at the machine. */}
           <button
             onClick={() => void stop()}
             style={{ ...btn, marginTop: 10, width: '100%', justifyContent: 'center', color: WARN, borderColor: 'rgba(245,158,11,0.35)' }}
@@ -1856,6 +1882,15 @@ export function CuttingPlotter(): React.ReactNode {
               ? 'Nothing has reached the machine yet, so stopping now leaves it with nothing.'
               : 'That only stops the rest of the stream leaving PressKit. Whatever the machine already has, it will finish - stop the machine at the machine.'}
           </div>
+          {stopNote && (
+            <div style={{
+              fontSize: 11, color: WARN, marginTop: 8, lineHeight: 1.5,
+              background: 'rgba(245,158,11,0.10)', border: '1px solid rgba(245,158,11,0.30)',
+              borderRadius: 8, padding: '8px 10px',
+            }}>
+              {stopNote}
+            </div>
+          )}
         </div>
       )}
     </div>

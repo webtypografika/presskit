@@ -105,6 +105,57 @@ if (/CABLE_WRITE_TIMEOUT_MS/.test(engine)) {
     + 'the half-cut sheet the timeout exists to prevent.')
 }
 
+/* ── 6. the stop must not tear a cable down mid-write ────────────────────────────────────────
+   🔴 THE SECOND REVIEW'S WORST FINDING, AND IT INVERTED THE FIRST FIX. `stopSending` used to call
+   `wire.destroy()` unconditionally. On a cable that asks the worker to close, with a 3 s budget,
+   through the same machinery whose timeout KILLS the thread — and on a stop the thread is BY
+   DEFINITION parked inside `WriteFile`, so the close cannot even be read, the timer always fires,
+   and the session kills a thread holding the device. Pressing Stop did not fail to release the
+   cutter; it MANUFACTURED the held handle, on a path where doing nothing would have closed it
+   cleanly at the next chunk boundary. */
+if (/tearDownIsUnsafe\(\) === false\) send\.wire\.destroy\(\)/.test(engine)) {
+  pass('the stop leaves a busy cable alone and lets the loop close it')
+} else {
+  fail('`stopSending` tears the wire down without asking whether that is safe. On a cable that '
+    + 'kills a thread parked inside a blocking Windows write and LEAVES THE CUTTER HELD — the '
+    + 'stop button creating the very fault it was meant to avoid.')
+}
+
+/* ── 7. the remedy must reach every branch that can face an operator ─────────────────────── */
+const remedyUses = (engine.match(/deviceMayBeHeld\(\)/g) || []).length
+const remedyOpen = /cable\.deviceMayBeHeld/.test(engine)
+if (remedyUses >= 3 && remedyOpen && /CABLE_HELD_REMEDY/.test(engine)) {
+  pass(`the held-cable remedy is spoken on every failing branch (${remedyUses} reads + the open)`)
+} else {
+  fail('the held-cable remedy is read on too few branches. It was once read ONLY on a write '
+    + 'failure, while the STOP branch — where a held handle is most likely — and the open '
+    + 'failure said nothing, so the one sentence that releases the machine never reached him.')
+}
+
+/* ── 8. a cable job must not keep an address, on EITHER side ─────────────────────────────── */
+if (/host: cableJob \? '' :/.test(engine)) {
+  pass('a cable job is stripped of any address the file carried')
+} else {
+  fail('`machineFromFile` keeps the file\'s host on a cable job. Files written in the hour before '
+    + 'the emit-side fix still carry an address, and job folders are a documented re-run path, so '
+    + 'such a file can still route a bench job over Wi-Fi to whatever answers there.')
+}
+
+/* ── 9. nothing may claim what the machine is doing ──────────────────────────────────────── */
+{
+  const renderer = read('src/renderer/src/components/tools/CuttingPlotter.tsx')
+  const cableLines = renderer.split('\n').filter(l => /^\s*cable[A-Za-z]+:/.test(l))
+  const liars = cableLines.filter(l => /\bis cut\b|machine keeps|already received/.test(l))
+  if (liars.length === 0) {
+    pass('no cable sentence claims what is on the bed or inside the machine')
+  } else {
+    fail(`${liars.length} cable sentence(s) assert machine or material state: `
+      + liars.map(l => l.trim().split(':')[0]).join(', ')
+      + '. The machine answers NOTHING, and in a head-up run the sheet is untouched — the engine\'s '
+      + 'own message is branched on headDown for exactly that reason, and both land in one panel.')
+  }
+}
+
 console.log(failed === 0
   ? '\nALL CHECKS PASSED — the road survives the parse, and every refusal has words.\n'
   : `\n${failed} CHECK(S) FAILED.\n`)

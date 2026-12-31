@@ -189,6 +189,27 @@ export interface SkycutMachineRecord extends SkycutMachine {
  */
 const CABLE_WRITE_TIMEOUT_MS = 60000
 
+/**
+ * What to tell an operator when a thread may have been abandoned inside a Windows call.
+ *
+ * 🔴 AND WHAT **NOT** TO TELL HIM. The first version of this sentence ended "nothing will be able
+ * to open the cutter - not this app and not SignMaster". That is FALSE, and falsely reassuring in
+ * the dangerous direction: the device is opened with FILE_SHARE_READ|WRITE, so a second open
+ * SUCCEEDS. He would switch the machine off and on as told, press Cut, watch it open fine, and
+ * conclude the warning was stale - while the abandoned thread can still be inside `WriteFile`
+ * with a chunk outstanding, which the power-cycled machine will happily drain INTO HIS NEW JOB.
+ *
+ * The share mode stays as it is on purpose. Exclusive access would make a leak truly lock the
+ * machine until PressKit is restarted, and a leak is the likelier accident; recoverability beats
+ * detection here. The honest consequence of that choice is that nothing in this process can warn
+ * him at open time, which is exactly why it has to be said HERE, at the moment it happens.
+ */
+const CABLE_HELD_REMEDY =
+  ' A thread inside Windows may still be holding this cable with a chunk outstanding. Nothing ' +
+  'here can take it back, and because the cutter allows shared access a new send would APPEAR ' +
+  'to work while those stray bytes can still land on top of it. Close PressKit and open it ' +
+  'again before you send to this machine.'
+
 /* Transport defaults, in one place, applied to every preset by `map`. */
 const TRANSPORT_DEFAULTS = {
   host: '',
@@ -287,6 +308,10 @@ export type SkycutTransportRefusalCode =
   | 'cableWriteTimeout'
   /** This build cannot drive a cable — not Windows, or the library is missing. */
   | 'cableNotSupported'
+  /** Asked something address-shaped of a cable card. NOT `cableNotSupported`, whose sentence
+      tells the operator to update PressKit — which would be a lie about a build that drives the
+      cable perfectly well and was simply asked to ping an address that does not exist. */
+  | 'cableHasNoAddress'
   /** Windows listed devices in words this build cannot read — a non-English installation. The
       honest answer, and emphatically NOT `cableNoDevice`: "nothing is plugged in" sends the
       operator to check a cable that is fine. */
@@ -600,7 +625,16 @@ export async function cutFromFile(
      * only do after showing the operator why the line was refused. */
     lineCheck: options?.lineCheck === 'skip' ? 'skip' : 'require',
     /* No renderer asked for this one, so there is nobody to stream progress to. The send is still
-       tracked in `activeSends`, so a PressKit window that is open can still stop it. */
+       tracked in `activeSends`.
+       ⚠️ AND THAT LAST PART IS NOT TRUE YET, so it is written here rather than believed: an
+       earlier version of this comment claimed "a PressKit window that is open can still stop
+       it". It cannot. No `onProgress` is passed on this path, so every progress event is
+       dropped; the floating card that carries the only Stop button in either program renders
+       only when `progress` is non-null, and the re-attach effect sets `sending` without ever
+       setting `progress`. PressCal has no stop control at all and the local server exposes no
+       stop route. So a job started from PressCal cannot be stopped from software on EITHER road
+       — this predates the cable and is not caused by it, but the cable is where it hurts, since
+       the machine answers nothing and the only remaining stop is the one on the machine. */
   })
 }
 
@@ -656,8 +690,16 @@ function machineFromFile(block: CutJobMachineJson | undefined): MachineFromFile 
       ? `file:${model}@cable:${(block.cableSerial ?? '').trim()}`
       : `file:${model}@${(block.host ?? '').trim()}:${block.port ?? preset.port}`,
     label: (block.label ?? '').trim() || preset.label,
-    host: (block.host ?? '').trim(),
-    port: block.port ?? preset.port,
+    /* 🔴 A CABLE JOB GETS NO ADDRESS HERE EITHER, WHATEVER THE FILE SAYS — the same guard as the
+       one PressCal now applies when writing, repeated on the receiving side, and not redundantly.
+       PressCal stopped EMITTING host/port for a cable job on 31/12/2026, but files written in the
+       hour before that still carry all four fields and are sitting in job folders right now; the
+       folder list is a documented re-run path, so those files WILL be opened again. A hand-made
+       or hand-edited file can carry both too. Dropping the address when the road is the cable
+       means no such file can ever route a cable job to an address — which is the whole accident:
+       a D24 job on the bench going out over Wi-Fi to whatever answered at the D60's address. */
+    host: cableJob ? '' : (block.host ?? '').trim(),
+    port: cableJob ? preset.port : (block.port ?? preset.port),
     /* 🔴 ONE WORD EARNS THE CABLE, EVERYTHING ELSE IS THE NETWORK — including a file that has
        never heard of this field, which is every file written before today. A job that has been
        going over Wi-Fi must not change roads because PressKit updated. */
@@ -685,7 +727,12 @@ function validateAddress(m: SkycutMachineRecord): SkycutEngineRefusal[] {
     if (m.cableSerial.trim() === '') out.push(refuse('cableSerialNotFound', `${m.label}: the card names no machine`))
     /* BOTH timeouts, not one. `connectTimeoutMs` is handed to `openCable` as the open timeout,
        so a card carrying a nonsense value would make the open give up instantly or never — and
-       it was the one skipped check on this path that something downstream actually reads. */
+       it was the one skipped check on this path that something downstream actually reads.
+       `writeTimeoutMs` is NOT read on this road — the cable writes against
+       CABLE_WRITE_TIMEOUT_MS — and it is still checked here on purpose: one card carries BOTH
+       roads' settings, deliberately, so that switching back to the network costs no retyping. A
+       nonsense value parked on a cable card would bite the moment he switches back, and refusing
+       it here is refusing it while he is looking at the card. */
     if (!Number.isInteger(m.connectTimeoutMs) || m.connectTimeoutMs < 100) {
       out.push(refuse('timeoutInvalid', `connectTimeoutMs=${m.connectTimeoutMs}`))
     }
@@ -1063,7 +1110,7 @@ export function probeMachine(machine: SkycutMachineRecord): Promise<SkycutProbeR
     return Promise.resolve({
       ok: false,
       ms: 0,
-      refusals: [refuse('cableNotSupported', `${machine.label} is on a cable, not on the network`)],
+      refusals: [refuse('cableHasNoAddress', `${machine.label} is on a cable, not on the network`)],
       message: `${machine.label} is connected by cable. There is no address to try. Use "See what is plugged in" instead.`,
     })
   }
@@ -1259,7 +1306,7 @@ export async function checkLine(
       heldSurvived: false, heldOutcome: 'neverOpened', heldMs: 0, heldOpenMs: null,
       verdict: 'dead',
       stopped: false,
-      refusals: [refuse('cableNotSupported', `${machine.label} is on a cable; there is no line to measure`)],
+      refusals: [refuse('cableHasNoAddress', `${machine.label} is on a cable; there is no line to measure`)],
       message: `${machine.label} is connected by cable, not by network, so there is no line to test. Nothing was sent.`,
     }
   }
@@ -1559,7 +1606,7 @@ interface ActiveSend {
      down. On a cable there is no socket to destroy, and a Stop button that works on Wi-Fi and
      does nothing on the cable is worse than no button: the operator presses it and believes the
      machine has been told. */
-  wire: { destroy(): void } | null
+  wire: SkycutWire | null
   stopped: boolean
   /* 🔴 WHICH IT IS CHANGES WHAT IS TRUE. During 'checking' the machine is
      receiving nothing, no job socket is even open, and the guard below must not
@@ -1580,6 +1627,9 @@ interface ActiveSend {
   /* The progress sink, so a stop can say so THE MOMENT it is pressed rather than whenever the
      wire gets around to returning. */
   report: ((phase: SkycutProgress['phase'], message: string) => void) | null
+  /* Which physical cutter this send has in its hands, when the road is the cable. Empty on the
+     network. See the collision guard below for why the card's id is not enough. */
+  cableSerial: string
 }
 
 /* Keyed by sendId, with one send per machine enforced below. */
@@ -1620,7 +1670,17 @@ export function stopSending(sendId: string): { ok: boolean; refusals: SkycutEngi
   send.stopped = true
   send.wake?.()
   send.socket?.destroy()
-  send.wire?.destroy()
+  /* 🔴 TEARING THE CABLE DOWN HERE IS WHAT **CREATED** THE LEAK, so it is not done any more.
+     Review traced it: `destroy()` asks the worker to close, with a 3 s budget, through the same
+     machinery whose timeout KILLS the thread. On a stop the thread is by definition parked inside
+     `WriteFile`, so the queued close cannot even be READ until that call returns, the 3 s timer
+     always fires, and the session kills a thread that is holding the device. Pressing Stop did
+     not merely fail to release the cutter — it manufactured the held handle, on a path where
+     doing nothing at all would have closed it cleanly: the send loop breaks at the next chunk
+     boundary and closes the wire itself, with the thread idle and the close taking milliseconds.
+     On a socket destroying IS the right move: the write in flight fails at once and the handle
+     goes with it. */
+  if (!send.socket && send.wire?.tearDownIsUnsafe() === false) send.wire.destroy()
   /* A socket write dies with the socket, so only a cable can still be mid-chunk here. */
   const inFlight = send.writing && send.socket === null
   if (inFlight) {
@@ -1665,6 +1725,8 @@ function wireFromSocket(socket: Socket, where: string): SkycutWire {
     destroy: () => { socket.destroy() },
     /* A destroyed socket is gone. Only a cable can leave something behind. */
     deviceMayBeHeld: () => false,
+    /* And a socket is always safe to tear down: the write in flight fails at once. */
+    tearDownIsUnsafe: () => false,
   }
 }
 
@@ -1735,9 +1797,20 @@ export async function sendStreamToMachine(args: {
   }
 
   /* One stream per machine. A second send into the same machine while the first
-     is still going interleaves two coordinate streams into one buffer. */
+     is still going interleaves two coordinate streams into one buffer.
+
+     🔴 AND ON A CABLE THE KEY IS THE DEVICE, NOT THE CARD. `machine.id` names a CARD: a job that
+     came from a cut file carries the synthetic `file:d24@cable:SKYCUT_B9FA`, while the same
+     physical cutter picked by hand in the plotter tab carries the stored card's id. Two different
+     ids, one machine — and the worker cannot catch it either, because after the no-respawn fix
+     each session owns its own thread and its own `handle`, so `cableAlreadyOpen` can no longer
+     fire between them. The device is opened with shared access, so Windows will not refuse the
+     second open. Nothing but this line stands between two jobs and one buffer. */
+  const sameDevice = (s: ActiveSend): boolean =>
+    s.machineId === machine.id
+    || (machine.transport === 'cable' && s.cableSerial !== '' && s.cableSerial === machine.cableSerial.trim())
   for (const s of activeSends.values()) {
-    if (s.machineId === machine.id) {
+    if (sameDevice(s)) {
       return {
         ...base,
         ok: false,
@@ -1768,6 +1841,7 @@ export async function sendStreamToMachine(args: {
   const send: ActiveSend = {
     sendId, machineId: machine.id, socket: null, wire: null,
     stopped: false, wake: null, phase: 'checking', writing: false, report: null,
+    cableSerial: machine.transport === 'cable' ? machine.cableSerial.trim() : '',
   }
   activeSends.set(sendId, send)
 
@@ -1882,7 +1956,12 @@ export async function sendStreamToMachine(args: {
         return outcome({
           ok: false,
           refusals: [cable.refusal],
-          message: `Could not open ${where}: ${cable.refusal.detail ?? cable.refusal.code}. Nothing was sent.`,
+          /* 🔴 "Nothing was sent" IS TRUE ABOUT THE BYTES AND SILENT ABOUT THE HANDLE. The open
+             can give up a moment AFTER Windows handed us the device, so this branch has to be
+             able to say so — it was the one failure path where the flag existed and could not
+             be reached. */
+          message: `Could not open ${where}: ${cable.refusal.detail ?? cable.refusal.code}. Nothing was sent.`
+            + (cable.deviceMayBeHeld ? CABLE_HELD_REMEDY : ''),
         })
       }
       wire = cable.wire
@@ -1960,7 +2039,8 @@ export async function sendStreamToMachine(args: {
       return outcome({
         ok: false,
         refusals: [refuse('stoppedByOperator')],
-        message: 'Stopped before any bytes were sent. Nothing reached the machine.',
+        message: 'Stopped before any bytes were sent. Nothing reached the machine.'
+          + (wire.deviceMayBeHeld() ? CABLE_HELD_REMEDY : ''),
       })
     }
 
@@ -1995,15 +2075,7 @@ export async function sendStreamToMachine(args: {
         const partial =
           `It stopped about ${pct}% of the way through - ` +
           `${chunksSent} of ${chunkTotal} chunks, ${bytesSent} of ${byteTotal} bytes.`
-        /* 🔴 THE ONE THING THAT RELEASES THE MACHINE, SAID OUT LOUD. A write that never came back
-           leaves a thread parked inside Windows still holding the device open; nothing in this
-           process can take that handle back, and the operator's next press of Cut would answer
-           "Windows error 32" naming no cause — and SignMaster would not open it either. */
-        const heldLine = wire.deviceMayBeHeld()
-          ? ' The cable to this machine is still held open by the write that never came back: ' +
-            'close PressKit and open it again before trying, or nothing will be able to open the ' +
-            'cutter - not this app and not SignMaster.'
-          : ''
+        const heldLine = wire.deviceMayBeHeld() ? CABLE_HELD_REMEDY : ''
         report('failed', `Sending stopped on an error. ${partial}`)
         return outcome({
           ok: false,
@@ -2042,11 +2114,15 @@ export async function sendStreamToMachine(args: {
     }
 
     if (send.stopped) {
+      /* 🔴 THE STOP BRANCH IS WHERE A HELD CABLE IS MOST LIKELY, AND IT WAS THE ONE BRANCH THAT
+         SAID NOTHING. `deviceMayBeHeld()` was read only on a write failure; here the refusal
+         rendered is `stoppedByOperator`, whose sentence is "You stopped the send. The rest never
+         left PressKit." — every word true, and the word that matters absent. */
+      const heldLine = wire.deviceMayBeHeld() ? CABLE_HELD_REMEDY : ''
       wire.destroy()
-      /* "At least", deliberately. A stop that lands mid-chunk destroys the
-         socket with a write in flight, and a partial chunk that reached the
-         machine is not counted here — so this number is a floor, never a
-         boast. */
+      /* "At least", deliberately. A stop that lands mid-chunk is not counted here — on the
+         network the socket is destroyed with a write in flight, on the cable the chunk finishes
+         on its own — so this number is a floor, never a boast. */
       const left = `At least ${chunksSent} of ${chunkTotal} chunks (${bytesSent} of ${byteTotal} bytes) had already been sent.`
       report('stopped', `Stopped sending. ${left}`)
       return outcome({
@@ -2054,7 +2130,8 @@ export async function sendStreamToMachine(args: {
         refusals: [refuse('stoppedByOperator')],
         message:
           `Stopped sending. ${left} The rest never left PressKit. ` +
-          'The machine will finish what it already has - stop the machine at the machine.',
+          'The machine will finish what it already has - stop the machine at the machine.'
+          + heldLine,
       })
     }
 

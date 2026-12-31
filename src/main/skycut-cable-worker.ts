@@ -65,6 +65,12 @@ const WriteFile = k32.func('__stdcall', 'WriteFile', 'bool',
  * the machine moves to another port or is replugged. A path written down on a card is a path that
  * will one day open nothing — or, with the wrong serial in it, the other machine.
  */
+/* 🔴 EVERY REFUSAL CARRIES A DETAIL, AND THIS ONE WAS ADDED WITHOUT ONE — by the same commit
+   whose comment says every reply has one. The engine's message interpolates `detail ?? code`,
+   so without this the operator read the bare word "cableListUnreadable": a developer's
+   identifier, on the one failure that is nobody's fault and needs explaining most. */
+const LOCALE_DETAIL = 'Windows listed its devices in words this build cannot read'
+
 function devicesOnCable(): { devices: { serial: string; path: string }[]; readable: boolean } {
   const out = execFileSync('pnputil', ['/enum-interfaces'], { encoding: 'utf8', windowsHide: true })
   const found: { serial: string; path: string }[] = []
@@ -112,7 +118,7 @@ parentPort?.on('message', (req: CableWorkerRequest) => {
   try {
     if (req.cmd === 'list') {
       const seen = devicesOnCable()
-      if (!seen.readable) { reply({ id: req.id, ok: false, code: 'cableListUnreadable' }); return }
+      if (!seen.readable) { reply({ id: req.id, ok: false, code: 'cableListUnreadable', detail: LOCALE_DETAIL }); return }
       reply({ id: req.id, ok: true, serials: seen.devices.map(d => d.serial) })
       return
     }
@@ -120,7 +126,7 @@ parentPort?.on('message', (req: CableWorkerRequest) => {
     if (req.cmd === 'open') {
       if (handle) { reply({ id: req.id, ok: false, code: 'cableAlreadyOpen', detail: openSerial }); return }
       const seen = devicesOnCable()
-      if (!seen.readable) { reply({ id: req.id, ok: false, code: 'cableListUnreadable' }); return }
+      if (!seen.readable) { reply({ id: req.id, ok: false, code: 'cableListUnreadable', detail: LOCALE_DETAIL }); return }
       const devices = seen.devices
       /* 🔴 A DETAIL ON EVERY REFUSAL, INCLUDING THIS ONE. The message an operator reads
          interpolates `detail ?? code`, so a refusal with no detail reached him as the bare word
