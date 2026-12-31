@@ -23,6 +23,7 @@ import { registerLicenseHandlers, startLicensePoller, checkLicense } from './lic
 import { initializeProfiles, registerProfileHandlers, createProfile, switchProfile, getActiveProfile, getActiveProfileId, listProfiles, updateProfile } from './profile-manager'
 import { registerCloudRootsHandlers, getCloudRoots, resolvePortablePath, toPortablePath, detectCloudRoots, autoMigratePaths } from './cloud-roots'
 import { registerSkycutHandlers , cutFromFile } from './skycut-engine'
+import { cableSupported, cableSerials } from './skycut-cable'
 import { moveFolderMerging } from './folder-merge'
 
 let mainWindow: BrowserWindow | null = null
@@ -1815,7 +1816,16 @@ function startFileServer(): void {
          unknown field in silence, and a job the operator asked to cut three times would be cut
          once with nothing said. A flag per feature keeps PressCal out of the business of parsing
          version strings and comparing them, which is a second place to be wrong. */
-      res.end(JSON.stringify({ ok: true, paired: localKey() !== null, passes: true }))
+      /* `cable`: whether this build can send down a USB cable at all. It is a real question and
+         not a constant — it is Windows-only, and it needs a library that a build could be missing
+         — so it is ASKED here rather than declared. PressCal must not offer the choice to a build
+         that would refuse it at the moment a blade is waiting. */
+      res.end(JSON.stringify({
+        ok: true,
+        paired: localKey() !== null,
+        passes: true,
+        cable: cableSupported().ok,
+      }))
       return
     }
 
@@ -1887,6 +1897,34 @@ function startFileServer(): void {
     }
 
     // Cloud roots: GET /roots → [{ placeholder, label, localPath }]
+    /* ═══ GET /?cableDevices — WHICH SKYCUTS ARE ON A CABLE RIGHT NOW ═════════
+     *
+     * 🔴 READ LIVE, NEVER REMEMBERED. A serial is a machine; the device path that reaches it is
+     * not, and it changes with the socket it is plugged into. The card stores the SERIAL and asks
+     * this route what is actually there, which is also what lets it say «αυτό το μηχάνημα δεν
+     * είναι στο καλώδιο τώρα» instead of failing at send time.
+     *
+     * ⚠️ NOT ON /health. Answering this means enumerating devices, which costs a process and a
+     * thread; /health is polled, and a poll that spawns pnputil every few seconds is a tax on a
+     * machine that is also ripping. */
+    if (parsed.query.cableDevices) {
+      const support = cableSupported()
+      if (!support.ok) {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, supported: false, why: support.why, serials: [] }))
+        return
+      }
+      void cableSerials().then((r) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(
+          r.ok
+            ? { ok: true, supported: true, serials: r.serials }
+            : { ok: false, supported: true, refusal: r.refusal, serials: [] },
+        ))
+      })
+      return
+    }
+
     if (parsed.pathname === '/roots') {
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify(getCloudRoots()))

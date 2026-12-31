@@ -1,0 +1,160 @@
+/**
+ * THE CABLE, ON ITS OWN THREAD.
+ *
+ * 🔴 WHY A THREAD AT ALL. Writing to this device BLOCKS. The machine's buffer is small and the
+ * whole reason the stream is paced is that it fills; when it is full, `WriteFile` does not return
+ * until the machine has chewed through enough to take more. On the main thread that is a frozen
+ * window for as long as the job takes — and, far worse, a dead Stop button, which is the one
+ * control that matters while a blade is moving.
+ *
+ * 🔴 WHY NOT `fs`. Windows reports this device as FILE_TYPE_UNKNOWN. The C runtime refuses to wrap
+ * such a handle, so libuv reports UV_UNKNOWN (-4094), so `fs.open` fails — with every flag
+ * combination, every form of the path, and every version of Node and Electron. Proved on
+ * 31/12/2026 against a D24 on the cable: eleven flag combinations opened it through the Windows
+ * call directly, and all four through `fs` failed. This is not a setting that can be found. The
+ * only way in is to call Windows ourselves, which is what this file does.
+ *
+ * 🔴 ZERO BYTES UNLESS ASKED. `WriteFile` is reached from exactly one message, `write`, and that
+ * message carries the bytes the protocol composed. Nothing in this file composes a command, adds
+ * a byte, or retries a write on its own. A retry would be a second stream landing on top of the
+ * first — garbage coordinates on a machine holding a blade.
+ *
+ * 🔴 NEVER PICKS A MACHINE. George has two Skycuts. The caller names a serial; if that serial is
+ * not on a cable, this refuses by name. If it names none and two are plugged in, this refuses
+ * too. Choosing for him is how the wrong machine cuts.
+ */
+import { parentPort, workerData } from 'node:worker_threads'
+import { execFileSync } from 'node:child_process'
+
+/* The printer-class device interface. Skycut binds to Microsoft's own `usbprint.sys` — it is a
+   printer as far as Windows is concerned, which is why no driver has to be installed and why
+   this is the GUID to look under. */
+const PRINTER_INTERFACE_GUID = '{28d78fad-5a12-11d1-ae5b-0000f803a8c2}'
+/* The family's USB vendor id. Not a model: every Skycut in the D series answers to it. */
+const SKYCUT_VID = 'VID_0483'
+
+const GENERIC_WRITE = 0x40000000
+const FILE_SHARE_READ_WRITE = 0x00000003
+const OPEN_EXISTING = 3
+
+export type CableWorkerRequest =
+  | { id: number; cmd: 'list' }
+  | { id: number; cmd: 'open'; serial: string }
+  | { id: number; cmd: 'write'; bytes: Uint8Array }
+  | { id: number; cmd: 'close' }
+
+export type CableWorkerReply =
+  | { id: number; ok: true; serials?: string[]; device?: string; written?: number }
+  | { id: number; ok: false; code: string; detail?: string }
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+const koffi: any = require(workerData.koffiPath)
+const k32 = koffi.load('kernel32.dll')
+const CreateFileW = k32.func('__stdcall', 'CreateFileW', 'void*',
+  ['str16', 'uint32', 'uint32', 'void*', 'uint32', 'uint32', 'void*'])
+const CloseHandle = k32.func('__stdcall', 'CloseHandle', 'bool', ['void*'])
+const GetLastError = k32.func('__stdcall', 'GetLastError', 'uint32', [])
+/* The one call that moves bytes. Declared once, used from one place. */
+const WriteFile = k32.func('__stdcall', 'WriteFile', 'bool',
+  ['void*', 'void*', 'uint32', koffi.out(koffi.pointer('uint32')), 'void*'])
+
+/**
+ * Every Skycut currently on a cable, by serial, read from a LIVE enumeration.
+ *
+ * 🔴 THE PATH IS NEVER STORED. It carries the serial and the interface GUID, and it changes when
+ * the machine moves to another port or is replugged. A path written down on a card is a path that
+ * will one day open nothing — or, with the wrong serial in it, the other machine.
+ */
+function devicesOnCable(): { serial: string; path: string }[] {
+  const out = execFileSync('pnputil', ['/enum-interfaces'], { encoding: 'utf8', windowsHide: true })
+  const found: { serial: string; path: string }[] = []
+  let path: string | null = null
+  for (const raw of out.split(/\r?\n/)) {
+    const line = raw.trim()
+    const m = line.match(/^Interface Path:\s*(\S+)/i)
+    if (m) { path = m[1]; continue }
+    /* Only an ENABLED interface is a machine that is actually there. A Skycut that was unplugged
+       still has a disabled interface listed, with the same shape, and opening it fails late
+       instead of refusing early. */
+    if (/^Interface Status:\s*Enabled/i.test(line) && path) {
+      const p = path
+      path = null
+      if (!p.includes(SKYCUT_VID)) continue
+      if (!p.toLowerCase().includes(PRINTER_INTERFACE_GUID)) continue
+      const parts = p.split('#')
+      const serial = parts.length >= 3 ? parts[2] : ''
+      if (serial) found.push({ serial, path: p })
+    }
+  }
+  return found
+}
+
+let handle: unknown = null
+let openSerial = ''
+
+const reply = (m: CableWorkerReply): void => { parentPort?.postMessage(m) }
+
+parentPort?.on('message', (req: CableWorkerRequest) => {
+  try {
+    if (req.cmd === 'list') {
+      reply({ id: req.id, ok: true, serials: devicesOnCable().map(d => d.serial) })
+      return
+    }
+
+    if (req.cmd === 'open') {
+      if (handle) { reply({ id: req.id, ok: false, code: 'cableAlreadyOpen', detail: openSerial }); return }
+      const devices = devicesOnCable()
+      if (devices.length === 0) { reply({ id: req.id, ok: false, code: 'cableNoDevice' }); return }
+      const wanted = devices.find(d => d.serial === req.serial)
+      if (!wanted) {
+        reply({
+          id: req.id, ok: false, code: 'cableSerialNotFound',
+          detail: `${req.serial}; on the cable now: ${devices.map(d => d.serial).join(', ')}`,
+        })
+        return
+      }
+      const h = CreateFileW(wanted.path, GENERIC_WRITE, FILE_SHARE_READ_WRITE, null, OPEN_EXISTING, 0, null)
+      const addr = BigInt(koffi.address(h))
+      if (addr === (1n << 64n) - 1n || addr === 0n) {
+        reply({ id: req.id, ok: false, code: 'cableOpenFailed', detail: `Windows error ${GetLastError()}` })
+        return
+      }
+      handle = h
+      openSerial = wanted.serial
+      reply({ id: req.id, ok: true, device: wanted.path })
+      return
+    }
+
+    if (req.cmd === 'write') {
+      if (!handle) { reply({ id: req.id, ok: false, code: 'cableNotOpen' }); return }
+      const buf = Buffer.from(req.bytes)
+      const written = [0]
+      const ok = WriteFile(handle, buf, buf.length, written, null)
+      if (!ok) {
+        reply({ id: req.id, ok: false, code: 'cableWriteFailed', detail: `Windows error ${GetLastError()}` })
+        return
+      }
+      /* A short write is a failure here and not something to loop over: looping would resend part
+         of a chunk the machine may already hold, and the protocol's chunks are not resumable. */
+      if (written[0] !== buf.length) {
+        reply({ id: req.id, ok: false, code: 'cableWriteShort', detail: `${written[0]} of ${buf.length} bytes` })
+        return
+      }
+      reply({ id: req.id, ok: true, written: written[0] })
+      return
+    }
+
+    if (req.cmd === 'close') {
+      if (handle) { CloseHandle(handle); handle = null; openSerial = '' }
+      reply({ id: req.id, ok: true })
+      return
+    }
+  } catch (e) {
+    reply({ id: req.id, ok: false, code: 'cableWorkerFault', detail: (e as Error).message })
+  }
+})
+
+/* 🔴 THE HANDLE IS CLOSED ON THE WAY OUT, because a worker shares the process's handle table: a
+   thread that simply ends leaves the device held open, and the next send — or SignMaster — finds
+   it busy for as long as the app runs. */
+process.on('exit', () => { if (handle) { try { CloseHandle(handle) } catch { /* going down anyway */ } } })
