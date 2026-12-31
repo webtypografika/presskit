@@ -157,7 +157,10 @@ parentPort?.on('message', (req: CableWorkerRequest) => {
     }
 
     if (req.cmd === 'write') {
-      if (!handle) { reply({ id: req.id, ok: false, code: 'cableNotOpen' }); return }
+      if (!handle) {
+        reply({ id: req.id, ok: false, code: 'cableNotOpen', detail: 'the cable was not open when PressKit tried to send down it' })
+        return
+      }
       const buf = Buffer.from(req.bytes)
       const written = [0]
       const ok = WriteFile(handle, buf, buf.length, written, null)

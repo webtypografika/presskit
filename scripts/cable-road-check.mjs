@@ -76,13 +76,54 @@ if (codes.length < 5) {
   fail(`only ${codes.length} cable refusal codes found in the engine union — this check is `
     + 'probably reading the wrong thing. Fix the check.')
 } else {
+  /* ⚠️ THE TAB THIS CHECKS IS NOT WIRED INTO THE APP, and that is deliberate — the owner asked
+     for it in those words: «δεν μας νοιάζει ούτε τι μηχανήματα ούτε λίστα με δουλειές ούτε τίποτα.
+     Μόνο από presscal εντολές και ρυθμίσεις. Το presskit αναλαμβάνει σιωπηλά.» So nothing in
+     REFUSAL_TEXT reaches a screen today; it is kept, and kept complete, because the component is
+     the one place a job can be inspected by hand if something ever goes wrong, and a half-filled
+     table would be a trap for whoever revives it. The check that guards the channel that DOES
+     exist is the next one. */
   const renderer = read('src/renderer/src/components/tools/CuttingPlotter.tsx')
   const missing = codes.filter(c => !new RegExp(`\\n\\s*${c}:`).test(renderer))
   if (missing.length === 0) {
-    pass(`all ${codes.length} cable refusals have a sentence in the tab`)
+    pass(`all ${codes.length} cable refusals have a sentence in the (unwired) tab`)
   } else {
     fail(`${missing.length} cable refusal code(s) have NO sentence in REFUSAL_TEXT: `
-      + `${missing.join(', ')}. Each of those reaches the operator as the raw identifier.`)
+      + `${missing.join(', ')}. The tab does not ship today, but an incomplete table is a trap `
+      + 'for whoever wires it back in.')
+  }
+
+  /* ── 5b. THE CHANNEL THAT ACTUALLY REACHES A PERSON ──────────────────────────────────────
+     🔴 PressCal shows the engine's `message` verbatim, by the owner's own rule, and under it a
+     line built as `code: detail` for each refusal. So on the road this app really runs, the
+     DETAIL is the sentence a printer reads — and a refusal without one degrades to the bare
+     identifier on his screen. Two were shipped that way and both were found by review. */
+  const worker = read('src/main/skycut-cable-worker.ts')
+  /* Brace-counted, not pattern-matched: these replies embed template literals that contain
+     `}` themselves (`${req.serial}`), so a lazy `[^}]*` stops inside the message and reads five
+     replies where there are ten. A check that silently measures the wrong thing is worse than
+     no check, which is why it refuses below when the count looks too small. */
+  const replies = []
+  for (let i = worker.indexOf('reply({'); i !== -1; i = worker.indexOf('reply({', i + 1)) {
+    let depth = 0
+    let j = i + 'reply('.length - 1
+    for (; j < worker.length; j++) {
+      if (worker[j] === '{' || worker[j] === '(') depth++
+      else if (worker[j] === '}' || worker[j] === ')') { depth--; if (depth === 0) break }
+    }
+    const body = worker.slice(i, j + 1)
+    if (/ok: false/.test(body)) replies.push(body)
+  }
+  const bare = replies.filter(b => !/detail:/.test(b))
+    .map(b => (b.match(/code: '([a-zA-Z]+)'/) ?? [])[1] ?? '?')
+  if (replies.length < 8) {
+    fail(`only ${replies.length} worker refusals found — this check is reading the wrong thing. Fix it.`)
+  } else if (bare.length === 0) {
+    pass(`all ${replies.length} worker refusals carry a detail a printer can read`)
+  } else {
+    fail(`${bare.length} worker refusal(s) carry NO detail: ${bare.join(', ')}. PressCal prints `
+      + '"code: detail" under the engine\'s message, so these reach the owner as a bare '
+      + 'developer identifier — on a screen where every other line is plain English.')
   }
 }
 
