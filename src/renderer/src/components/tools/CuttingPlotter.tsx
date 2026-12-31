@@ -343,6 +343,26 @@ const REFUSAL_TEXT: Record<string, string> = {
   sendAlreadyRunning: 'This machine is already being sent to. Two streams down one socket are not two jobs - they are garbage coordinates.',
   sendNotFound: 'That send is already over.',
   stoppedByOperator: 'You stopped the send. The rest never left PressKit.',
+
+  /* ── The cable ──────────────────────────────────────────────────────────────────────────────
+     🔴 ALL TEN, AND THE GAP THAT MADE THEM NECESSARY. When the cable road was first built, not
+     one of these codes had a line here, so every single cable fault reached the operator as
+     "Unrecognised reason from the cutter engine: cableNoDevice" — a developer's identifier, in
+     front of a man holding a sheet of vinyl. The engine deliberately refuses BY NAME instead of
+     with a sentence precisely so this table can say the right thing in the right place; a code
+     with no entry here throws that whole design away and produces the blank failure this app
+     treats as the worst outcome there is. A new cable* code MUST arrive with its sentence. */
+  cableNoDevice: 'No Skycut is on a cable right now. Check that it is switched on and that the cable is in both ends - then press "See what is plugged in" again.',
+  cableSerialNotFound: 'The machine this card names is not the one on the cable. The detail below says what IS plugged in - either plug in the right machine or fix the card.',
+  cableOpenFailed: 'Windows would not let PressKit open the cutter. If this says error 32, something else is holding it: SignMaster, another copy of PressKit, or a send that died without letting go. Close them and try again.',
+  cableAlreadyOpen: 'This cutter is already open for another job in this same copy of PressKit. Two streams into one machine are not two jobs - they are garbage coordinates.',
+  cableNotOpen: 'The cable was not open when PressKit tried to send down it. Nothing was sent.',
+  cableWriteFailed: 'The cable failed partway. The machine keeps whatever it already received.',
+  cableWriteShort: 'Windows accepted fewer bytes than PressKit handed it, which on this road means the stream is no longer whole. It is NOT retried - a repeated chunk is a second set of coordinates, not a correction.',
+  cableWriteTimeout: 'The machine stopped taking bytes and never started again. Whatever already reached it is cut; the rest never left PressKit.',
+  cableNotSupported: 'This build cannot send down a cable - it needs Windows and the cable library that ships with it. Use the network road, or update PressKit.',
+  cableListUnreadable: 'Windows listed its devices in words this build of PressKit cannot read, which happens on a Windows that is not in English. This says NOTHING about your cable - it says PressKit could not look. Use the network road for now and tell support which language your Windows is in.',
+  cableWorkerFault: 'The part of PressKit that talks to the cable stopped answering. If a job was running, the cutter may still be held open: close PressKit and open it again before trying.',
 }
 
 const NOTE_TEXT: Record<string, string> = {

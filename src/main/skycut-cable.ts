@@ -31,6 +31,15 @@ export interface SkycutWire {
   readonly label: string
   write(bytes: Uint8Array, timeoutMs: number): Promise<SkycutEngineRefusal | null>
   destroy(): void
+  /**
+   * 🔴 TRUE WHEN THIS ROAD MAY HAVE LEFT THE DEVICE HELD OPEN, so the message an operator reads
+   * can say the one thing that fixes it. Only a cable can answer yes: a socket that is destroyed
+   * is gone, while a thread parked inside a blocking Windows call owns a handle that nothing in
+   * this process can take back. Saying "quit PressKit" is not a confession, it is the remedy —
+   * and without it he is left pressing Cut at a machine that answers `Windows error 32` with no
+   * cause named, and SignMaster cannot open it either.
+   */
+  deviceMayBeHeld(): boolean
 }
 
 const refuse = (code: SkycutCableRefusalCode, detail?: string): SkycutEngineRefusal =>
@@ -46,14 +55,33 @@ export function cableSupported(): { ok: boolean; why?: string } {
 
 interface Pending { resolve: (r: unknown) => void; timer: NodeJS.Timeout }
 
+/**
+ * One session, ONE thread, for its whole life.
+ *
+ * 🔴 IT NEVER RESPAWNS, AND THE FIRST DRAFT DID — which produced the worst defect review found in
+ * this feature. When a write timed out, the old code terminated the thread and set `worker = null`;
+ * the send loop then called `destroy()`, which asked for a `close`, which SPAWNED A FRESH THREAD.
+ * That thread's handle was null, so it answered "closed, fine" and was torn down. Meanwhile the
+ * original thread — which `terminate()` cannot interrupt, because it is inside a blocking Windows
+ * call and not in JavaScript — was still holding the cutter open. The app reported a clean close
+ * and the machine stayed locked until PressKit quit. A dead session now STAYS dead and says so.
+ */
 class CableSession {
   private worker: Worker | null = null
+  private started = false
   private seq = 0
   private pending = new Map<number, Pending>()
   private dead = false
+  /** Set when a thread was abandoned mid-call. From then on the device may be held by it. */
+  private held = false
 
-  private spawn(): Worker {
+  deviceMayBeHeld(): boolean { return this.held }
+
+  private spawn(): Worker | null {
     if (this.worker) return this.worker
+    /* Dead, or already used and gone. Either way there is no honest thread to hand back. */
+    if (this.started) return null
+    this.started = true
     const w = new Worker(join(__dirname, 'skycut-cable-worker.js'), {
       workerData: { koffiPath: require.resolve('koffi') },
     })
@@ -83,15 +111,22 @@ class CableSession {
 
   async ask<T>(msg: Record<string, unknown>, timeoutMs: number, onTimeout: SkycutCableRefusalCode): Promise<T> {
     const w = this.spawn()
+    if (!w) {
+      return { ok: false, code: 'cableWorkerFault', detail: 'this cable session has already ended' } as T
+    }
     const id = ++this.seq
     return new Promise<T>((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
-        /* 🔴 A STUCK WRITE CANNOT BE UNSTUCK. The thread is inside a Windows call that has not
-           returned; there is nothing to cancel. Ending the thread frees the app, and the handle
-           goes with the process — said plainly rather than pretended away, because the machine may
-           well be holding bytes it has not finished with. */
-        try { this.worker?.terminate() } catch { /* already gone */ }
+        /* 🔴 A STUCK WRITE CANNOT BE UNSTUCK, AND PRETENDING OTHERWISE IS THE DEFECT. The thread
+           is inside a Windows call that has not returned; there is nothing to cancel, and
+           `terminate()` only stops JavaScript at the next interrupt check — which a thread in
+           native code never reaches. So the thread may run on, and it owns the handle. Ending the
+           session here frees the APP, not the device: `held` records that, the wire reports it,
+           and the operator is told the one thing that actually releases it. */
+        this.held = true
+        this.dead = true
+        try { this.worker?.terminate() } catch { /* already gone, or beyond reach */ }
         this.worker = null
         resolve({ id, ok: false, code: onTimeout, detail: `no answer after ${timeoutMs} ms` } as T)
       }, timeoutMs)
@@ -107,6 +142,7 @@ class CableSession {
   stop(): void {
     try { this.worker?.terminate() } catch { /* already gone */ }
     this.worker = null
+    this.dead = true
   }
 }
 
@@ -151,7 +187,13 @@ Promise<{ ok: true; wire: SkycutWire; device: string } | { ok: false; refusal: S
         { cmd: 'write', bytes }, timeoutMs, 'cableWriteTimeout')
       return r.ok ? null : refuse(r.code ?? 'cableWriteFailed', r.detail)
     },
+    deviceMayBeHeld: () => session.deviceMayBeHeld(),
     destroy() {
+      /* 🔴 ONLY A LIVE THREAD CAN CLOSE THE HANDLE IT OPENED. If the session already died —
+         a write that never came back, a thread that faulted — there is nobody to ask, and the
+         first draft's mistake was to ask anyway, which started a FRESH thread that truthfully
+         reported closing the nothing it held. No respawn now: `ask` refuses on a dead session,
+         and `deviceMayBeHeld()` is what the operator's message is built from instead. */
       void session.ask({ cmd: 'close' }, 3000, 'cableWorkerFault').finally(() => session.stop())
     },
   }

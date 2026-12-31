@@ -65,20 +65,34 @@ const WriteFile = k32.func('__stdcall', 'WriteFile', 'bool',
  * the machine moves to another port or is replugged. A path written down on a card is a path that
  * will one day open nothing — or, with the wrong serial in it, the other machine.
  */
-function devicesOnCable(): { serial: string; path: string }[] {
+function devicesOnCable(): { devices: { serial: string; path: string }[]; readable: boolean } {
   const out = execFileSync('pnputil', ['/enum-interfaces'], { encoding: 'utf8', windowsHide: true })
   const found: { serial: string; path: string }[] = []
   let path: string | null = null
+  /* 🔴 WHETHER WE COULD READ THIS AT ALL, which is a different question from what we found.
+     `pnputil`'s field labels are LOCALISED: on a Greek, German or Polish Windows neither pattern
+     below matches a single line, and the first draft answered that with an empty list — "no
+     cutter is plugged in", about a machine sitting right there on a good cable. The device PATHS
+     are not localised (they are device ids), so they are matched on their own shape; if paths
+     appear and no status label ever does, we know the output is in a language this build cannot
+     read, and we say THAT instead of inventing an absence. */
+  const PATH_SHAPE = /\\\\\?\\[A-Za-z]+#[^\s]*#\{[0-9a-fA-F-]{36}\}/
+  let sawPath = false
+  let sawStatus = false
   for (const raw of out.split(/\r?\n/)) {
     const line = raw.trim()
-    const m = line.match(/^Interface Path:\s*(\S+)/i)
-    if (m) { path = m[1]; continue }
+    const shaped = line.match(PATH_SHAPE)
+    if (shaped) { path = shaped[0]; sawPath = true; continue }
     /* Only an ENABLED interface is a machine that is actually there. A Skycut that was unplugged
        still has a disabled interface listed, with the same shape, and opening it fails late
        instead of refusing early. */
-    if (/^Interface Status:\s*Enabled/i.test(line) && path) {
+    const status = line.match(/^[^:]*:\s*(Enabled|Disabled)\s*$/i)
+    if (status) {
+      sawStatus = true
+      const enabled = status[1].toLowerCase() === 'enabled'
       const p = path
       path = null
+      if (!enabled || !p) continue
       if (!p.includes(SKYCUT_VID)) continue
       if (!p.toLowerCase().includes(PRINTER_INTERFACE_GUID)) continue
       const parts = p.split('#')
@@ -86,7 +100,7 @@ function devicesOnCable(): { serial: string; path: string }[] {
       if (serial) found.push({ serial, path: p })
     }
   }
-  return found
+  return { devices: found, readable: !sawPath || sawStatus }
 }
 
 let handle: unknown = null
@@ -97,14 +111,25 @@ const reply = (m: CableWorkerReply): void => { parentPort?.postMessage(m) }
 parentPort?.on('message', (req: CableWorkerRequest) => {
   try {
     if (req.cmd === 'list') {
-      reply({ id: req.id, ok: true, serials: devicesOnCable().map(d => d.serial) })
+      const seen = devicesOnCable()
+      if (!seen.readable) { reply({ id: req.id, ok: false, code: 'cableListUnreadable' }); return }
+      reply({ id: req.id, ok: true, serials: seen.devices.map(d => d.serial) })
       return
     }
 
     if (req.cmd === 'open') {
       if (handle) { reply({ id: req.id, ok: false, code: 'cableAlreadyOpen', detail: openSerial }); return }
-      const devices = devicesOnCable()
-      if (devices.length === 0) { reply({ id: req.id, ok: false, code: 'cableNoDevice' }); return }
+      const seen = devicesOnCable()
+      if (!seen.readable) { reply({ id: req.id, ok: false, code: 'cableListUnreadable' }); return }
+      const devices = seen.devices
+      /* 🔴 A DETAIL ON EVERY REFUSAL, INCLUDING THIS ONE. The message an operator reads
+         interpolates `detail ?? code`, so a refusal with no detail reached him as the bare word
+         "cableNoDevice" — a developer's identifier, on the single most ordinary cable failure
+         there is. Every other reply here carries one; this was the gap. */
+      if (devices.length === 0) {
+        reply({ id: req.id, ok: false, code: 'cableNoDevice', detail: `looking for ${req.serial}; no Skycut is on a cable right now` })
+        return
+      }
       const wanted = devices.find(d => d.serial === req.serial)
       if (!wanted) {
         reply({

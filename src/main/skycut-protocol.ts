@@ -775,11 +775,41 @@ export function parseCutFile(raw: unknown): ParseCutFileResult {
           axis = axisRaw
         }
       }
+      /* 🔴 WHICH ROAD, AND WHICH MACHINE ON IT. These two were added to the file format on
+         31/12/2026 and NOT to this block, and the defect that produced was total and silent: this
+         object is an explicit WHITELIST, so `transport` and `cableSerial` were dropped here, at
+         the parse, before the engine ever saw them. Every cable job therefore fell back to the
+         network — and since the file also still carried the card's address, the job went to
+         whatever answered THERE. On a bench with two cutters that is correct bytes arriving at
+         the wrong machine, which is the single outcome this whole feature exists to prevent.
+         Caught by review before it shipped; the lesson is that a whitelist is a place a new
+         field has to be added by hand, and nothing fails loudly when it is not. */
+      const transportRaw = strOrUndef(m.transport, 'transport')
+      /* Refused BY NAME, exactly like the axis convention above and for the same reason: a word
+         this build does not know must not fall through to a road nobody chose. 'network' and
+         absence both mean the network; anything else is somebody's typo or another version's
+         idea, and guessing which is how a job goes down the wrong road. */
+      let transport: string | undefined
+      if (transportRaw !== undefined) {
+        if (transportRaw !== 'cable' && transportRaw !== 'network') {
+          refusals.push({ code: 'machineBlockMalformed', detail: 'transport ' + transportRaw })
+        } else {
+          transport = transportRaw
+        }
+      }
+      const cableSerial = strOrUndef(m.cableSerial, 'cableSerial')
+      /* 🔴 A CABLE JOB WITHOUT A SERIAL IS REFUSED HERE, not three layers down. There is nothing
+         to look for, and "the one that is plugged in" is the guess that cuts the wrong material
+         the first day two are. */
+      if (transport === 'cable' && (cableSerial === undefined || cableSerial.trim() === '')) {
+        refusals.push({ code: 'machineBlockMalformed', detail: 'transport cable with no cableSerial' })
+      }
       machine = {
         axisConvention: axis,
         model: strOrUndef(m.model, 'model'),
         label: strOrUndef(m.label, 'label'),
         host, port, limitsMm,
+        transport, cableSerial,
       }
     }
   }
